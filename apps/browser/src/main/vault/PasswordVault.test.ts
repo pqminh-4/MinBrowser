@@ -139,6 +139,17 @@ describe('PasswordVault (DPAPI fail-safe, AAD origin binding & CRUD)', () => {
       db.listSyncTombstones().some((t) => t.entityType === 'vault' && t.entityKey === 'https://example.com|newuser'),
     ).toBe(true);
 
+    // Save-password prompt is strictly scoped to (windowId, activeTabId)
+    vault.proposeSaveFromPage('https://login.example.com', 'Login', 'alice', 'NewPass!987', {
+      windowId: 'win-1',
+      tabId: 'tab-A',
+    });
+    expect(vault.getPendingSavePrompt('win-1', 'tab-A')?.domain).toBe('login.example.com');
+    expect(vault.getPendingSavePrompt('win-1', 'tab-B')).toBeNull();
+    expect(vault.getPendingSavePrompt('win-2', 'tab-A')).toBeNull();
+    vault.clearPendingSaveForTab('win-1', 'tab-A');
+    expect(vault.getPendingSavePrompt('win-1', 'tab-A')).toBeNull();
+
     db.close();
   });
 });

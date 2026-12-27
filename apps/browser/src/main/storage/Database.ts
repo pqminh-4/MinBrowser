@@ -5,14 +5,21 @@ import {
   DEFAULT_WEB_PANELS,
   type BookmarkEntry,
   type BrowserSettings,
+  type CollectionItemRecord,
+  type CollectionRecord,
   type CustomCosmeticRule,
+  type CustomFilterListRecord,
+  type CustomNetworkRuleRecord,
   type DownloadItemRecord,
   type ExtensionRecord,
   type HistoryEntry,
+  type InstalledPwaApp,
   type NoteRecord,
+  type ReadingListItem,
   type SitePermissionDecision,
   type SitePermissionRule,
   type SiteRulesOverview,
+  type SiteSearchEngine,
   type SpeedDialItem,
   type SyncTombstoneEntity,
   type SyncTombstoneRecord,
@@ -288,6 +295,79 @@ export class MinDatabase {
         deleted_at INTEGER NOT NULL,
         PRIMARY KEY (entity_type, entity_key)
       );
+
+      CREATE TABLE IF NOT EXISTS site_forgetful (
+        domain TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS site_block_scripts (
+        domain TEXT PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_filter_lists (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        rule_count INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS custom_network_rules (
+        id TEXT PRIMARY KEY,
+        rule TEXT NOT NULL UNIQUE,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS collections (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        color TEXT NOT NULL DEFAULT '#7DA6B8',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS collection_items (
+        id TEXT PRIMARY KEY,
+        collection_id TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'page',
+        title TEXT NOT NULL,
+        url TEXT,
+        text_content TEXT NOT NULL DEFAULT '',
+        note TEXT NOT NULL DEFAULT '',
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS reading_list (
+        id TEXT PRIMARY KEY,
+        url TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        domain TEXT NOT NULL,
+        favicon TEXT,
+        is_read INTEGER NOT NULL DEFAULT 0,
+        added_at INTEGER NOT NULL,
+        read_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS site_search_engines (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        keyword TEXT NOT NULL UNIQUE,
+        url_template TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS installed_apps (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL UNIQUE,
+        domain TEXT NOT NULL,
+        favicon TEXT,
+        created_at INTEGER NOT NULL
+      );
     `);
 
     // Forward-compatible column migrations for existing databases
@@ -327,6 +407,24 @@ export class MinDatabase {
         insertWp.run(panel.id, panel.title, panel.url, panel.icon, panel.sortOrder ?? 0);
       }
       this.setMeta('web_panels_seeded', '1');
+    }
+
+    const ssCount = Number(db.prepare('SELECT COUNT(*) as c FROM site_search_engines').get()?.c ?? 0);
+    if (ssCount === 0 && !this.getMeta('site_search_seeded')) {
+      const insertSs = db.prepare(
+        'INSERT INTO site_search_engines (id, name, keyword, url_template) VALUES (?, ?, ?, ?)',
+      );
+      const defaults: SiteSearchEngine[] = [
+        { id: 'ss-yt', name: 'YouTube', keyword: 'yt', urlTemplate: 'https://www.youtube.com/results?search_query={q}' },
+        { id: 'ss-gh', name: 'GitHub', keyword: 'gh', urlTemplate: 'https://github.com/search?q={q}' },
+        { id: 'ss-mdn', name: 'MDN Docs', keyword: 'mdn', urlTemplate: 'https://developer.mozilla.org/en-US/search?q={q}' },
+        { id: 'ss-npm', name: 'npm', keyword: 'npm', urlTemplate: 'https://www.npmjs.com/search?q={q}' },
+        { id: 'ss-wiki', name: 'Wikipedia', keyword: 'wiki', urlTemplate: 'https://en.wikipedia.org/w/index.php?search={q}' },
+      ];
+      for (const item of defaults) {
+        insertSs.run(item.id, item.name, item.keyword, item.urlTemplate);
+      }
+      this.setMeta('site_search_seeded', '1');
     }
   }
 
@@ -1056,6 +1154,12 @@ export class MinDatabase {
     const darkRows = this.sqlite
       .prepare('SELECT domain FROM site_dark_mode WHERE enabled = 1 ORDER BY domain ASC')
       .all();
+    const forgetfulRows = this.sqlite
+      .prepare('SELECT domain FROM site_forgetful WHERE enabled = 1 ORDER BY domain ASC')
+      .all();
+    const scriptRows = this.sqlite
+      .prepare('SELECT domain FROM site_block_scripts WHERE enabled = 1 ORDER BY domain ASC')
+      .all();
 
     return {
       shieldOverrides: shieldRows.map((r) => ({
@@ -1068,7 +1172,385 @@ export class MinDatabase {
         zoomFactor: Number(r.zoom_factor),
       })),
       siteDarkModes: darkRows.map((r) => String(r.domain)),
+      forgetfulSites: forgetfulRows.map((r) => String(r.domain)),
+      scriptBlockedSites: scriptRows.map((r) => String(r.domain)),
     };
+  }
+
+  // ---------------- Forgetful Browsing & Per-Site JS Blocking ----------------
+  public getSiteForgetful(domain: string): boolean {
+    if (!domain || domain.startsWith('min://')) return false;
+    const row = this.sqlite.prepare('SELECT enabled FROM site_forgetful WHERE domain = ?').get(domain);
+    return row ? Number(row.enabled) === 1 : false;
+  }
+
+  public setSiteForgetful(domain: string, enabled: boolean): void {
+    if (!domain || domain.startsWith('min://')) return;
+    if (!enabled) {
+      this.sqlite.prepare('DELETE FROM site_forgetful WHERE domain = ?').run(domain);
+    } else {
+      this.sqlite
+        .prepare('INSERT INTO site_forgetful (domain, enabled) VALUES (?, 1) ON CONFLICT(domain) DO UPDATE SET enabled = 1')
+        .run(domain);
+    }
+  }
+
+  public getSiteBlockScripts(domain: string): boolean {
+    if (!domain || domain.startsWith('min://')) return false;
+    const row = this.sqlite.prepare('SELECT enabled FROM site_block_scripts WHERE domain = ?').get(domain);
+    return row ? Number(row.enabled) === 1 : false;
+  }
+
+  public setSiteBlockScripts(domain: string, enabled: boolean): void {
+    if (!domain || domain.startsWith('min://')) return;
+    if (!enabled) {
+      this.sqlite.prepare('DELETE FROM site_block_scripts WHERE domain = ?').run(domain);
+    } else {
+      this.sqlite
+        .prepare('INSERT INTO site_block_scripts (domain, enabled) VALUES (?, 1) ON CONFLICT(domain) DO UPDATE SET enabled = 1')
+        .run(domain);
+    }
+  }
+
+  // ---------------- Custom Filter Lists & Manual Rules (Brave Shields) ----------------
+  public listCustomFilterLists(): CustomFilterListRecord[] {
+    const rows = this.sqlite
+      .prepare('SELECT id, name, url, enabled, rule_count, updated_at FROM custom_filter_lists ORDER BY name ASC')
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      url: String(r.url),
+      enabled: Number(r.enabled) === 1,
+      ruleCount: Number(r.rule_count ?? 0),
+      updatedAt: r.updated_at ? Number(r.updated_at) : null,
+    }));
+  }
+
+  public addCustomFilterList(name: string, url: string): CustomFilterListRecord {
+    const cleanUrl = url.trim();
+    const existing = this.sqlite
+      .prepare('SELECT id, name, url, enabled, rule_count, updated_at FROM custom_filter_lists WHERE url = ?')
+      .get(cleanUrl);
+    if (existing) {
+      return {
+        id: String(existing.id),
+        name: String(existing.name),
+        url: String(existing.url),
+        enabled: Number(existing.enabled) === 1,
+        ruleCount: Number(existing.rule_count ?? 0),
+        updatedAt: existing.updated_at ? Number(existing.updated_at) : null,
+      };
+    }
+    const rec: CustomFilterListRecord = {
+      id: `cfl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: name.trim() || cleanUrl.split('/').pop() || 'Custom List',
+      url: cleanUrl,
+      enabled: true,
+      ruleCount: 0,
+      updatedAt: null,
+    };
+    this.sqlite
+      .prepare(
+        'INSERT INTO custom_filter_lists (id, name, url, enabled, rule_count, updated_at) VALUES (?, ?, ?, 1, 0, NULL)',
+      )
+      .run(rec.id, rec.name, rec.url);
+    return rec;
+  }
+
+  public toggleCustomFilterList(id: string): CustomFilterListRecord[] {
+    this.sqlite.prepare('UPDATE custom_filter_lists SET enabled = CASE WHEN enabled = 1 THEN 0 ELSE 1 END WHERE id = ?').run(id);
+    return this.listCustomFilterLists();
+  }
+
+  public updateCustomFilterListStats(id: string, ruleCount: number, updatedAt: number): void {
+    this.sqlite
+      .prepare('UPDATE custom_filter_lists SET rule_count = ?, updated_at = ? WHERE id = ?')
+      .run(ruleCount, updatedAt, id);
+  }
+
+  public removeCustomFilterList(id: string): CustomFilterListRecord[] {
+    this.sqlite.prepare('DELETE FROM custom_filter_lists WHERE id = ?').run(id);
+    return this.listCustomFilterLists();
+  }
+
+  public listCustomNetworkRules(): CustomNetworkRuleRecord[] {
+    const rows = this.sqlite
+      .prepare('SELECT id, rule, enabled, created_at FROM custom_network_rules ORDER BY created_at DESC')
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      rule: String(r.rule),
+      enabled: Number(r.enabled) === 1,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  public addCustomNetworkRule(rule: string): CustomNetworkRuleRecord | null {
+    const clean = rule.trim();
+    if (!clean || clean.startsWith('!') || clean.length > 500) return null;
+    const now = Date.now();
+    const rec: CustomNetworkRuleRecord = {
+      id: `cnr-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      rule: clean,
+      enabled: true,
+      createdAt: now,
+    };
+    this.sqlite
+      .prepare('INSERT OR IGNORE INTO custom_network_rules (id, rule, enabled, created_at) VALUES (?, ?, 1, ?)')
+      .run(rec.id, rec.rule, rec.createdAt);
+    return rec;
+  }
+
+  public removeCustomNetworkRule(id: string): CustomNetworkRuleRecord[] {
+    this.sqlite.prepare('DELETE FROM custom_network_rules WHERE id = ?').run(id);
+    return this.listCustomNetworkRules();
+  }
+
+  // ---------------- Collections (Edge) ----------------
+  public listCollections(): CollectionRecord[] {
+    const rows = this.sqlite
+      .prepare(
+        `SELECT c.id, c.name, c.color, c.created_at, c.updated_at,
+                (SELECT COUNT(*) FROM collection_items ci WHERE ci.collection_id = c.id) AS item_count
+         FROM collections c ORDER BY c.updated_at DESC`,
+      )
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      color: String(r.color),
+      itemCount: Number(r.item_count ?? 0),
+      createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at),
+    }));
+  }
+
+  public createCollection(name: string, color = '#7DA6B8'): CollectionRecord {
+    const now = Date.now();
+    const rec: CollectionRecord = {
+      id: `col-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      name: name.trim() || 'Collection',
+      color,
+      itemCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.sqlite
+      .prepare('INSERT INTO collections (id, name, color, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(rec.id, rec.name, rec.color, rec.createdAt, rec.updatedAt);
+    return rec;
+  }
+
+  public deleteCollection(id: string): void {
+    this.sqlite.prepare('DELETE FROM collection_items WHERE collection_id = ?').run(id);
+    this.sqlite.prepare('DELETE FROM collections WHERE id = ?').run(id);
+  }
+
+  public listCollectionItems(collectionId: string): CollectionItemRecord[] {
+    const rows = this.sqlite
+      .prepare(
+        `SELECT id, collection_id, kind, title, url, text_content, note, sort_order, created_at
+         FROM collection_items WHERE collection_id = ? ORDER BY sort_order ASC, created_at DESC`,
+      )
+      .all(collectionId);
+    return rows.map((r) => ({
+      id: String(r.id),
+      collectionId: String(r.collection_id),
+      kind: String(r.kind) as CollectionItemRecord['kind'],
+      title: String(r.title),
+      url: r.url ? String(r.url) : null,
+      textContent: String(r.text_content ?? ''),
+      note: String(r.note ?? ''),
+      sortOrder: Number(r.sort_order ?? 0),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  public addCollectionItem(input: {
+    collectionId: string;
+    kind: CollectionItemRecord['kind'];
+    title: string;
+    url?: string | null;
+    textContent?: string;
+    note?: string;
+  }): CollectionItemRecord {
+    const now = Date.now();
+    const maxOrder = Number(
+      this.sqlite
+        .prepare('SELECT COALESCE(MAX(sort_order), -1) AS m FROM collection_items WHERE collection_id = ?')
+        .get(input.collectionId)?.m ?? -1,
+    );
+    const rec: CollectionItemRecord = {
+      id: `ci-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      collectionId: input.collectionId,
+      kind: input.kind,
+      title: input.title.trim() || input.url || 'Item',
+      url: input.url ?? null,
+      textContent: input.textContent ?? '',
+      note: input.note ?? '',
+      sortOrder: maxOrder + 1,
+      createdAt: now,
+    };
+    this.sqlite
+      .prepare(
+        `INSERT INTO collection_items (id, collection_id, kind, title, url, text_content, note, sort_order, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(rec.id, rec.collectionId, rec.kind, rec.title, rec.url, rec.textContent, rec.note, rec.sortOrder, rec.createdAt);
+    this.sqlite.prepare('UPDATE collections SET updated_at = ? WHERE id = ?').run(now, input.collectionId);
+    return rec;
+  }
+
+  public deleteCollectionItem(id: string): void {
+    this.sqlite.prepare('DELETE FROM collection_items WHERE id = ?').run(id);
+  }
+
+  // ---------------- Reading List (Chrome / Edge) ----------------
+  public listReadingList(): ReadingListItem[] {
+    const rows = this.sqlite
+      .prepare(
+        'SELECT id, url, title, domain, favicon, is_read, added_at, read_at FROM reading_list ORDER BY is_read ASC, added_at DESC',
+      )
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      url: String(r.url),
+      title: String(r.title),
+      domain: String(r.domain),
+      favicon: r.favicon ? String(r.favicon) : null,
+      isRead: Number(r.is_read) === 1,
+      addedAt: Number(r.added_at),
+      readAt: r.read_at ? Number(r.read_at) : null,
+    }));
+  }
+
+  public getReadingListUnreadCount(): number {
+    return Number(this.sqlite.prepare('SELECT COUNT(*) AS c FROM reading_list WHERE is_read = 0').get()?.c ?? 0);
+  }
+
+  public addReadingListItem(item: { url: string; title: string; domain: string; favicon?: string | null }): ReadingListItem {
+    const now = Date.now();
+    const existing = this.sqlite
+      .prepare('SELECT id, url, title, domain, favicon, is_read, added_at, read_at FROM reading_list WHERE url = ?')
+      .get(item.url);
+    if (existing) {
+      this.sqlite.prepare('UPDATE reading_list SET is_read = 0, read_at = NULL, added_at = ? WHERE id = ?').run(now, existing.id);
+      return {
+        id: String(existing.id),
+        url: String(existing.url),
+        title: item.title || String(existing.title),
+        domain: String(existing.domain),
+        favicon: item.favicon ?? (existing.favicon ? String(existing.favicon) : null),
+        isRead: false,
+        addedAt: now,
+        readAt: null,
+      };
+    }
+    const rec: ReadingListItem = {
+      id: `rl-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      url: item.url,
+      title: item.title.trim() || item.domain || item.url,
+      domain: item.domain,
+      favicon: item.favicon ?? null,
+      isRead: false,
+      addedAt: now,
+      readAt: null,
+    };
+    this.sqlite
+      .prepare(
+        'INSERT INTO reading_list (id, url, title, domain, favicon, is_read, added_at, read_at) VALUES (?, ?, ?, ?, ?, 0, ?, NULL)',
+      )
+      .run(rec.id, rec.url, rec.title, rec.domain, rec.favicon, rec.addedAt);
+    return rec;
+  }
+
+  public setReadingListRead(id: string, isRead: boolean): ReadingListItem[] {
+    this.sqlite
+      .prepare('UPDATE reading_list SET is_read = ?, read_at = ? WHERE id = ?')
+      .run(isRead ? 1 : 0, isRead ? Date.now() : null, id);
+    return this.listReadingList();
+  }
+
+  public removeReadingListItem(id: string): ReadingListItem[] {
+    this.sqlite.prepare('DELETE FROM reading_list WHERE id = ?').run(id);
+    return this.listReadingList();
+  }
+
+  // ---------------- Site Search Engines ----------------
+  public listSiteSearchEngines(): SiteSearchEngine[] {
+    const rows = this.sqlite
+      .prepare('SELECT id, name, keyword, url_template FROM site_search_engines ORDER BY keyword ASC')
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      keyword: String(r.keyword),
+      urlTemplate: String(r.url_template),
+    }));
+  }
+
+  public addSiteSearchEngine(input: { name: string; keyword: string; urlTemplate: string }): SiteSearchEngine | null {
+    const kw = input.keyword.trim().toLowerCase().replace(/\s+/g, '');
+    const tpl = input.urlTemplate.trim();
+    if (!kw || (!tpl.includes('{q}') && !tpl.includes('%s'))) return null;
+    const rec: SiteSearchEngine = {
+      id: `ss-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      name: input.name.trim() || kw,
+      keyword: kw,
+      urlTemplate: tpl,
+    };
+    this.sqlite
+      .prepare(
+        `INSERT INTO site_search_engines (id, name, keyword, url_template) VALUES (?, ?, ?, ?)
+         ON CONFLICT(keyword) DO UPDATE SET name = excluded.name, url_template = excluded.url_template`,
+      )
+      .run(rec.id, rec.name, rec.keyword, rec.urlTemplate);
+    return rec;
+  }
+
+  public removeSiteSearchEngine(id: string): SiteSearchEngine[] {
+    this.sqlite.prepare('DELETE FROM site_search_engines WHERE id = ?').run(id);
+    return this.listSiteSearchEngines();
+  }
+
+  // ---------------- Installed PWA Web Apps ----------------
+  public listInstalledApps(): InstalledPwaApp[] {
+    const rows = this.sqlite
+      .prepare('SELECT id, name, url, domain, favicon, created_at FROM installed_apps ORDER BY created_at DESC')
+      .all();
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      url: String(r.url),
+      domain: String(r.domain),
+      favicon: r.favicon ? String(r.favicon) : null,
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  public saveInstalledApp(input: { name: string; url: string; domain: string; favicon?: string | null }): InstalledPwaApp {
+    const now = Date.now();
+    const rec: InstalledPwaApp = {
+      id: `pwa-${now}-${Math.random().toString(36).slice(2, 5)}`,
+      name: input.name.trim() || input.domain,
+      url: input.url,
+      domain: input.domain,
+      favicon: input.favicon ?? null,
+      createdAt: now,
+    };
+    this.sqlite
+      .prepare(
+        `INSERT INTO installed_apps (id, name, url, domain, favicon, created_at) VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(url) DO UPDATE SET name = excluded.name, favicon = COALESCE(excluded.favicon, installed_apps.favicon)`,
+      )
+      .run(rec.id, rec.name, rec.url, rec.domain, rec.favicon, rec.createdAt);
+    return rec;
+  }
+
+  public removeInstalledApp(id: string): InstalledPwaApp[] {
+    this.sqlite.prepare('DELETE FROM installed_apps WHERE id = ?').run(id);
+    return this.listInstalledApps();
   }
 
   // ---------------- Encrypted Password Vault Rows ----------------

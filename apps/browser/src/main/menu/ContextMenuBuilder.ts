@@ -58,6 +58,13 @@ export interface WebContextCallbacks {
   onForward: () => void;
   onReload: () => void;
   onToggleBookmark: () => void;
+  onAddToReadingList?: () => void;
+  onSaveToCollections?: (selectionText?: string) => void;
+  onAskAiSelection?: (selectionText: string) => void;
+  onTranslateSelection?: (selectionText: string) => void;
+  onToggleTranslatePage?: () => void;
+  onToggleReadAloud?: () => void;
+  onShowQrCode?: () => void;
   onBlockElement: () => void;
   onToggleReader: () => void;
   onToggleSmartDark: () => void;
@@ -149,13 +156,30 @@ export function buildWebPageContextMenu(params: WebContextParams, cb: WebContext
       () => cb.onOpenNewTab(buildSearchUrl(sel, cb.searchEngine ?? 'google'), true),
     );
     addItem(
-      { id: 'sel-translate', label: cm.translateSelection, icon: 'languages' },
-      () =>
-        cb.onOpenNewTab(
-          `https://translate.google.com/?sl=auto&tl=${cb.locale === 'vi' ? 'vi' : 'en'}&text=${encodeURIComponent(sel.slice(0, 600))}`,
-          true,
-        ),
+      { id: 'sel-translate', label: d.translate.contextMenuSelection, icon: 'languages' },
+      () => {
+        if (cb.onTranslateSelection) {
+          cb.onTranslateSelection(sel);
+        } else {
+          cb.onOpenNewTab(
+            `https://translate.google.com/?sl=auto&tl=${cb.locale === 'vi' ? 'vi' : 'en'}&text=${encodeURIComponent(sel.slice(0, 600))}`,
+            true,
+          );
+        }
+      },
     );
+    if (cb.onAskAiSelection) {
+      addItem(
+        { id: 'sel-ask-ai', label: d.aiSidebar.contextMenuAsk, icon: 'sparkles' },
+        () => cb.onAskAiSelection!(sel),
+      );
+    }
+    if (cb.onSaveToCollections) {
+      addItem(
+        { id: 'sel-collection', label: d.contextExtra.addToCollections, icon: 'folder' },
+        () => cb.onSaveToCollections!(sel),
+      );
+    }
     if (params.pageURL.startsWith('http')) {
       addItem(
         { id: 'sel-frag', label: cm.copyTextFragment, icon: 'link' },
@@ -188,8 +212,14 @@ export function buildWebPageContextMenu(params: WebContextParams, cb: WebContext
 
     const toolsSub: ContextMenuItemDescriptor[] = [
       { id: 'tool-reader', label: d.toolbar.readerMode, shortcut: 'Alt+R', icon: 'book', checked: cb.isReaderMode },
+      { id: 'tool-read-aloud', label: d.readAloud.tooltip, icon: 'volume-2' },
+      { id: 'tool-translate', label: d.translate.tooltip, icon: 'languages' },
       { id: 'tool-dark', label: d.toolbar.smartDark, shortcut: 'Alt+D', icon: 'sun-moon', checked: cb.isDarkMode },
       { id: 'tool-sep1', type: 'separator' },
+      { id: 'tool-readlist', label: d.contextExtra.addToReadingList, icon: 'book' },
+      { id: 'tool-collection', label: d.contextExtra.addToCollections, icon: 'folder' },
+      { id: 'tool-qr', label: d.contextExtra.showQrCode, icon: 'sparkles' },
+      { id: 'tool-sep1b', type: 'separator' },
       { id: 'tool-shot-vis', label: d.screenshot.captureVisible, shortcut: 'Ctrl+Shift+X', icon: 'camera' },
       { id: 'tool-shot-full', label: d.screenshot.captureFullPage, icon: 'camera' },
       { id: 'tool-sep2', type: 'separator' },
@@ -199,7 +229,12 @@ export function buildWebPageContextMenu(params: WebContextParams, cb: WebContext
       { id: 'tool-source', label: cm.viewSource, shortcut: 'Ctrl+U', icon: 'code' },
     ];
     actions.set('tool-reader', cb.onToggleReader);
+    if (cb.onToggleReadAloud) actions.set('tool-read-aloud', cb.onToggleReadAloud);
+    if (cb.onToggleTranslatePage) actions.set('tool-translate', cb.onToggleTranslatePage);
     actions.set('tool-dark', cb.onToggleSmartDark);
+    if (cb.onAddToReadingList) actions.set('tool-readlist', cb.onAddToReadingList);
+    if (cb.onSaveToCollections) actions.set('tool-collection', () => cb.onSaveToCollections!());
+    if (cb.onShowQrCode) actions.set('tool-qr', cb.onShowQrCode);
     actions.set('tool-shot-vis', () => cb.onScreenshot('visible'));
     actions.set('tool-shot-full', () => cb.onScreenshot('fullpage'));
     actions.set('tool-print', cb.onPrint);

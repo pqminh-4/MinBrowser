@@ -410,9 +410,15 @@ export class PasswordVault {
     }
   }
 
-  public getPendingSavePrompt(windowId?: string): Omit<PendingSaveCredential, 'password'> | null {
+  public getPendingSavePrompt(
+    windowId?: string,
+    activeTabId?: string | null,
+  ): Omit<PendingSaveCredential, 'password'> | null {
     if (!this.pendingSave) return null;
     if (windowId && this.pendingSave.windowId && this.pendingSave.windowId !== windowId) {
+      return null;
+    }
+    if (activeTabId !== undefined && this.pendingSave.tabId && this.pendingSave.tabId !== activeTabId) {
       return null;
     }
     const { password: _hidden, ...safe } = this.pendingSave;

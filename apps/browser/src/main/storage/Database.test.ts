@@ -229,6 +229,50 @@ describe('MinDatabase (SQLite WAL + FTS5 + Phase 2 tables)', () => {
     db.markStaleDownloadsInterrupted();
     expect(db.getDownloads().find((d) => d.id === 'dl-stale')?.state).toBe('interrupted');
 
+    // Brave Custom Filter Lists, Manual Rules, Forgetful & Per-site JS blocking
+    const cfl = db.addCustomFilterList('OISD Small', 'https://small.oisd.nl');
+    expect(db.listCustomFilterLists().length).toBe(1);
+    db.toggleCustomFilterList(cfl.id);
+    expect(db.listCustomFilterLists()[0].enabled).toBe(false);
+    db.removeCustomFilterList(cfl.id);
+    expect(db.listCustomFilterLists().length).toBe(0);
+
+    const cnr = db.addCustomNetworkRule('||ads.example.com^')!;
+    expect(db.listCustomNetworkRules().length).toBe(1);
+    db.removeCustomNetworkRule(cnr.id);
+    expect(db.listCustomNetworkRules().length).toBe(0);
+
+    db.setSiteForgetful('shop.example', true);
+    db.setSiteBlockScripts('untrusted.example', true);
+    expect(db.getSiteRulesOverview().forgetfulSites).toContain('shop.example');
+    expect(db.getSiteRulesOverview().scriptBlockedSites).toContain('untrusted.example');
+
+    // Edge Collections & Reading List
+    const col = db.createCollection('UI Inspiration', '#7DA6B8');
+    db.addCollectionItem({ collectionId: col.id, kind: 'page', title: 'Linear', url: 'https://linear.app' });
+    expect(db.listCollections()[0].itemCount).toBe(1);
+    expect(db.listCollectionItems(col.id).length).toBe(1);
+    db.deleteCollection(col.id);
+    expect(db.listCollections().length).toBe(0);
+
+    const rl = db.addReadingListItem({ url: 'https://blog.example/post', title: 'Deep Dive', domain: 'blog.example' });
+    expect(db.getReadingListUnreadCount()).toBe(1);
+    db.setReadingListRead(rl.id, true);
+    expect(db.getReadingListUnreadCount()).toBe(0);
+    db.removeReadingListItem(rl.id);
+    expect(db.listReadingList().length).toBe(0);
+
+    // Site Search Engines & Installed PWA Apps
+    expect(db.listSiteSearchEngines().length).toBeGreaterThanOrEqual(5);
+    const ss = db.addSiteSearchEngine({ name: 'StackOverflow', keyword: 'so', urlTemplate: 'https://stackoverflow.com/search?q={q}' })!;
+    expect(db.listSiteSearchEngines().some((s) => s.keyword === 'so')).toBe(true);
+    db.removeSiteSearchEngine(ss.id);
+
+    const pwa = db.saveInstalledApp({ name: 'Linear', url: 'https://linear.app', domain: 'linear.app' });
+    expect(db.listInstalledApps().length).toBe(1);
+    db.removeInstalledApp(pwa.id);
+    expect(db.listInstalledApps().length).toBe(0);
+
     db.close();
   });
 });

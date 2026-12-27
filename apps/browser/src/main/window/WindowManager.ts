@@ -175,6 +175,7 @@ export class WindowManager {
     const activeView = this.tabManager.getActiveView();
     const splitView = this.tabManager.getSplitView();
     const webPanelView = this.tabManager.getActiveWebPanelView();
+    const aiSidebarView = this.tabManager.getAiSidebarView();
     const peekView = this.tabManager.getPeekView();
 
     const visibleViews = new Set<WebContentsView>();
@@ -186,7 +187,11 @@ export class WindowManager {
       } else {
         if (activeView) visibleViews.add(activeView);
         if (splitView) visibleViews.add(splitView);
-        if (webPanelView) visibleViews.add(webPanelView);
+        if (aiSidebarView) {
+          visibleViews.add(aiSidebarView);
+        } else if (webPanelView) {
+          visibleViews.add(webPanelView);
+        }
       }
     }
 
@@ -222,24 +227,29 @@ export class WindowManager {
       return;
     }
 
+    const activeWcId = activeView && !activeView.webContents.isDestroyed() ? activeView.webContents.id : null;
+    const activeTabId = this.tabManager.getActiveTabId();
     const topBarH = settings.layoutMode === 'horizontal' ? 80 : 44;
     const bookmarksBarH = settings.showBookmarksBar ? 30 : 0;
     const findBarH = this.tabManager.getFindState().open ? 42 : 0;
-    const permBarH = this.permissions.getPending() ? 42 : 0;
+    const permBarH = this.permissions.getPendingForWebContents(activeWcId) ? 42 : 0;
     const saveCredBarH =
-      !this.tabManager.isIncognito && this.vault.getPendingSavePrompt(this.windowId) ? 42 : 0;
+      !this.tabManager.isIncognito && this.vault.getPendingSavePrompt(this.windowId, activeTabId) ? 42 : 0;
 
     const leftSidebarW =
       settings.layoutMode === 'horizontal'
         ? 8
-        : settings.sidebarCollapsed
+        : settings.sidebarCollapsed || settings.sidebarAutoHide
           ? 64
           : Math.max(196, Math.min(320, settings.sidebarWidth));
     const rightRailW = 42;
     const bottomPad = 8;
     const gap = 8;
 
-    const panelW = webPanelView ? Math.min(390, Math.floor(width * 0.32)) : 0;
+    const rightPanelView = aiSidebarView ?? webPanelView;
+    const panelW = rightPanelView
+      ? Math.min(aiSidebarView ? 440 : 390, Math.floor(width * (aiSidebarView ? 0.34 : 0.32)))
+      : 0;
     const viewportX = leftSidebarW;
     const viewportY = topBarH + bookmarksBarH + findBarH + permBarH + saveCredBarH;
     const viewportW = Math.max(240, width - leftSidebarW - rightRailW - (panelW > 0 ? panelW + gap : 0));
@@ -272,7 +282,15 @@ export class WindowManager {
       mountAndPosition(activeView, { x: viewportX, y: viewportY, width: viewportW, height: viewportH });
     }
 
-    if (webPanelView) {
+    if (aiSidebarView && panelW > 0) {
+      const aiHeaderH = 76;
+      mountAndPosition(aiSidebarView, {
+        x: viewportX + viewportW + gap,
+        y: viewportY + aiHeaderH,
+        width: panelW,
+        height: Math.max(120, viewportH - aiHeaderH),
+      });
+    } else if (webPanelView && panelW > 0) {
       mountAndPosition(webPanelView, {
         x: viewportX + viewportW + gap,
         y: viewportY,

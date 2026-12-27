@@ -1,6 +1,20 @@
 import { Readability } from '@mozilla/readability';
-import { ipcRenderer } from 'electron';
+import { ipcRenderer, webFrame } from 'electron';
 import { IPC, type Locale } from '@minbrowser/shared';
+
+// Execute Anti-Fingerprinting Farbling & GPC in main world synchronously at document_start
+// BEFORE any page script runs (bypasses strict CSP & Trusted Types cleanly).
+try {
+  const href = window.location?.href || '';
+  if (href.startsWith('http://') || href.startsWith('https://')) {
+    const initScript = ipcRenderer.sendSync(IPC.SHIELD_GET_PAGE_INIT, href) as string;
+    if (initScript) {
+      void webFrame.executeJavaScript(initScript, true);
+    }
+  }
+} catch {
+  // Ignore on restricted frames
+}
 
 interface CosmeticPayload {
   css: string;
@@ -764,6 +778,397 @@ ipcRenderer.on(IPC.READER_TOGGLE, (_e, locale?: Locale) => {
 
 ipcRenderer.on(IPC.PICKER_START, (_e, locale?: Locale) => {
   startVisualElementPicker(locale ?? 'vi');
+});
+
+// ---------------- Built-in Page Translation (Chrome style) ----------------
+let pageTranslated = false;
+let translatingInFlight = false;
+const originalTextNodes = new WeakMap<Text, string>();
+const translatedNodes: Text[] = [];
+
+function collectTranslatableTextNodes(): Text[] {
+  const out: Text[] = [];
+  const root = document.body;
+  if (!root) return out;
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'INPUT', 'SELECT', 'SVG', 'MATH']);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (SKIP_TAGS.has(parent.tagName) || parent.closest('#min-reader-overlay, #min-tts-bar, #min-translate-popup')) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      const txt = node.nodeValue?.trim() ?? '';
+      if (txt.length < 2 || /^[\d\s.,:;!?+\-*/=()[\]{}<>/@#$%^&|~`"'\\]+$/.test(txt)) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let cur: Node | null;
+  while ((cur = walker.nextNode()) && out.length < 260) {
+    out.push(cur as Text);
+  }
+  return out;
+}
+
+async function toggleFullPageTranslate(targetLang: string): Promise<void> {
+  if (translatingInFlight) return;
+  if (pageTranslated) {
+    for (const node of translatedNodes.splice(0)) {
+      const orig = originalTextNodes.get(node);
+      if (orig !== undefined && node.isConnected) {
+        node.nodeValue = orig;
+      }
+    }
+    pageTranslated = false;
+    ipcRenderer.send(IPC.TRANSLATE_STATE_CHANGED, false);
+    return;
+  }
+
+  const nodes = collectTranslatableTextNodes();
+  if (nodes.length === 0) return;
+
+  translatingInFlight = true;
+  try {
+    const CHUNK = 60;
+    for (let i = 0; i < nodes.length; i += CHUNK) {
+      const slice = nodes.slice(i, i + CHUNK);
+      const texts = slice.map((n) => n.nodeValue ?? '');
+      const translated = (await ipcRenderer.invoke(IPC.TRANSLATE_BATCH, texts, targetLang)) as string[];
+      for (let j = 0; j < slice.length; j++) {
+        const node = slice[j];
+        const nextText = translated[j];
+        if (nextText && node.isConnected) {
+          if (!originalTextNodes.has(node)) {
+            originalTextNodes.set(node, node.nodeValue ?? '');
+          }
+          node.nodeValue = nextText;
+          translatedNodes.push(node);
+        }
+      }
+    }
+    pageTranslated = true;
+    ipcRenderer.send(IPC.TRANSLATE_STATE_CHANGED, true);
+  } catch {
+    // Ignore network error
+  } finally {
+    translatingInFlight = false;
+  }
+}
+
+function showSelectionTranslatePopup(payload: { original: string; translated: string; locale: Locale }): void {
+  document.getElementById('min-translate-popup')?.remove();
+  const box = document.createElement('div');
+  box.id = 'min-translate-popup';
+  Object.assign(box.style, {
+    position: 'fixed',
+    right: '20px',
+    bottom: '20px',
+    zIndex: '2147483646',
+    maxWidth: '380px',
+    width: 'calc(100vw - 40px)',
+    background: '#1B222A',
+    color: '#EEF2F6',
+    border: '1px solid rgba(255,255,255,0.14)',
+    borderRadius: '12px',
+    padding: '14px 16px',
+    boxShadow: '0 14px 40px rgba(0,0,0,0.45)',
+    fontFamily: "'Segoe UI Variable Text', system-ui, sans-serif",
+    fontSize: '13.5px',
+    lineHeight: '1.5',
+  });
+
+  const head = document.createElement('div');
+  Object.assign(head.style, { display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' });
+  const title = document.createElement('strong');
+  title.textContent = payload.locale === 'vi' ? 'Bản dịch nhanh' : 'Quick Translation';
+  title.style.fontSize = '12.5px';
+  title.style.color = '#7DA6B8';
+
+  const closeBtn = document.createElement('button');
+  closeBtn.textContent = '×';
+  Object.assign(closeBtn.style, {
+    background: 'transparent',
+    border: 'none',
+    color: '#98A6B5',
+    fontSize: '18px',
+    cursor: 'pointer',
+    lineHeight: '1',
+  });
+  closeBtn.onclick = () => box.remove();
+  head.append(title, closeBtn);
+
+  const translatedEl = document.createElement('div');
+  translatedEl.textContent = payload.translated;
+  translatedEl.style.marginBottom = '10px';
+  translatedEl.style.whiteSpace = 'pre-wrap';
+
+  const footer = document.createElement('div');
+  Object.assign(footer.style, { display: 'flex', justifyContent: 'flex-end' });
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = payload.locale === 'vi' ? 'Sao chép' : 'Copy';
+  Object.assign(copyBtn.style, {
+    background: 'rgba(125,166,184,0.2)',
+    color: '#EEF2F6',
+    border: '1px solid rgba(125,166,184,0.45)',
+    borderRadius: '6px',
+    padding: '4px 10px',
+    fontSize: '12px',
+    cursor: 'pointer',
+  });
+  copyBtn.onclick = () => {
+    void navigator.clipboard?.writeText(payload.translated).catch(() => {});
+    copyBtn.textContent = payload.locale === 'vi' ? 'Đã sao chép ✓' : 'Copied ✓';
+  };
+  footer.append(copyBtn);
+
+  box.append(head, translatedEl, footer);
+  document.documentElement.appendChild(box);
+}
+
+ipcRenderer.on(IPC.TRANSLATE_TOGGLE_PAGE, (_e, payload?: { targetLang?: string }) => {
+  void toggleFullPageTranslate(payload?.targetLang || 'vi');
+});
+
+ipcRenderer.on(
+  IPC.TRANSLATE_SELECTION,
+  (_e, payload: { original: string; translated: string; locale: Locale }) => {
+    showSelectionTranslatePopup(payload);
+  },
+);
+
+// ---------------- Built-in Read Aloud TTS (Edge style, System Web Speech API) ----------------
+let readAloudActive = false;
+let readAloudPaused = false;
+let readAloudRate = 1.0;
+let readAloudIndex = 0;
+let readAloudBlocks: Array<{ el: HTMLElement | null; text: string }> = [];
+let readAloudVoiceUri = '';
+let highlightedEl: HTMLElement | null = null;
+
+function clearReadAloudHighlight(): void {
+  if (highlightedEl) {
+    highlightedEl.style.outline = '';
+    highlightedEl.style.backgroundColor = '';
+    highlightedEl = null;
+  }
+}
+
+function stopReadAloud(): void {
+  readAloudActive = false;
+  readAloudPaused = false;
+  try {
+    window.speechSynthesis?.cancel();
+  } catch {
+    // Ignore
+  }
+  clearReadAloudHighlight();
+  document.getElementById('min-tts-bar')?.remove();
+  ipcRenderer.send(IPC.READ_ALOUD_STATE_CHANGED, false);
+}
+
+function collectReadAloudBlocks(): Array<{ el: HTMLElement | null; text: string }> {
+  const readerRoot = document.getElementById('min-reader-overlay');
+  const root = readerRoot || document.querySelector('article, main, [role="main"]') || document.body;
+  if (!root) return [];
+
+  const blocks: Array<{ el: HTMLElement | null; text: string }> = [];
+  const candidates = root.querySelectorAll<HTMLElement>('h1, h2, h3, p, li, blockquote');
+  for (const el of candidates) {
+    if (el.closest('#min-tts-bar, #min-translate-popup, nav, header, footer')) continue;
+    const text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (text.length >= 20) {
+      blocks.push({ el, text: text.slice(0, 1200) });
+    }
+    if (blocks.length >= 120) break;
+  }
+  if (blocks.length === 0) {
+    const raw = (root.textContent || '').replace(/\s+/g, ' ').trim();
+    if (raw.length >= 10) {
+      for (let i = 0; i < Math.min(raw.length, 6000); i += 400) {
+        blocks.push({ el: null, text: raw.slice(i, i + 400) });
+      }
+    }
+  }
+  return blocks;
+}
+
+function speakBlockAt(idx: number, locale: Locale): void {
+  if (!readAloudActive || !window.speechSynthesis) return;
+  if (idx < 0 || idx >= readAloudBlocks.length) {
+    stopReadAloud();
+    return;
+  }
+  readAloudIndex = idx;
+  const block = readAloudBlocks[idx];
+  window.speechSynthesis.cancel();
+  clearReadAloudHighlight();
+
+  if (block.el && block.el.isConnected) {
+    highlightedEl = block.el;
+    block.el.style.outline = '2px solid rgba(125,166,184,0.85)';
+    block.el.style.backgroundColor = 'rgba(125,166,184,0.14)';
+    block.el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }
+
+  const utter = new SpeechSynthesisUtterance(block.text);
+  utter.rate = readAloudRate;
+  const voices = window.speechSynthesis.getVoices();
+  const chosen =
+    (readAloudVoiceUri ? voices.find((v) => v.voiceURI === readAloudVoiceUri) : null) ||
+    voices.find((v) => v.lang.toLowerCase().startsWith(document.documentElement.lang?.slice(0, 2).toLowerCase() || locale)) ||
+    voices[0];
+  if (chosen) utter.voice = chosen;
+
+  utter.onend = () => {
+    if (readAloudActive && !readAloudPaused) {
+      speakBlockAt(readAloudIndex + 1, locale);
+    }
+  };
+  utter.onerror = () => {
+    if (readAloudActive && !readAloudPaused) {
+      speakBlockAt(readAloudIndex + 1, locale);
+    }
+  };
+
+  window.speechSynthesis.speak(utter);
+  renderReadAloudBar(locale);
+}
+
+function renderReadAloudBar(locale: Locale): void {
+  let bar = document.getElementById('min-tts-bar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'min-tts-bar';
+    Object.assign(bar.style, {
+      position: 'fixed',
+      top: '14px',
+      left: '50%',
+      transform: 'translateX(-50%)',
+      zIndex: '2147483647',
+      display: 'flex',
+      alignItems: 'center',
+      gap: '8px',
+      padding: '8px 14px',
+      borderRadius: '999px',
+      background: 'rgba(22, 28, 35, 0.96)',
+      color: '#EEF2F6',
+      border: '1px solid rgba(125,166,184,0.45)',
+      boxShadow: '0 10px 32px rgba(0,0,0,0.45)',
+      fontFamily: "'Segoe UI Variable Text', system-ui, sans-serif",
+      fontSize: '12.5px',
+    });
+    document.documentElement.appendChild(bar);
+  }
+  bar.textContent = '';
+
+  const mkBtn = (label: string, onClick: () => void) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    Object.assign(b.style, {
+      background: 'rgba(255,255,255,0.08)',
+      color: '#EEF2F6',
+      border: '1px solid rgba(255,255,255,0.12)',
+      borderRadius: '6px',
+      padding: '3px 9px',
+      fontSize: '12px',
+      cursor: 'pointer',
+    });
+    b.onclick = onClick;
+    return b;
+  };
+
+  const status = document.createElement('span');
+  status.textContent = `${locale === 'vi' ? 'Đọc to' : 'Read Aloud'} (${readAloudIndex + 1}/${readAloudBlocks.length})`;
+  status.style.color = '#7DA6B8';
+  status.style.fontWeight = '600';
+
+  const prevBtn = mkBtn('⏮', () => speakBlockAt(Math.max(0, readAloudIndex - 1), locale));
+  const toggleBtn = mkBtn(readAloudPaused ? '▶' : '⏸', () => {
+    if (!window.speechSynthesis) return;
+    if (readAloudPaused) {
+      readAloudPaused = false;
+      window.speechSynthesis.resume();
+    } else {
+      readAloudPaused = true;
+      window.speechSynthesis.pause();
+    }
+    renderReadAloudBar(locale);
+  });
+  const nextBtn = mkBtn('⏭', () => speakBlockAt(readAloudIndex + 1, locale));
+
+  const rateSel = document.createElement('select');
+  Object.assign(rateSel.style, {
+    background: '#1C242D',
+    color: '#EEF2F6',
+    border: '1px solid rgba(255,255,255,0.15)',
+    borderRadius: '6px',
+    padding: '3px 6px',
+    fontSize: '12px',
+  });
+  for (const r of [0.75, 1.0, 1.25, 1.5, 1.75, 2.0]) {
+    const opt = document.createElement('option');
+    opt.value = String(r);
+    opt.textContent = `${r}x`;
+    if (r === readAloudRate) opt.selected = true;
+    rateSel.appendChild(opt);
+  }
+  rateSel.onchange = () => {
+    readAloudRate = Number(rateSel.value) || 1.0;
+    speakBlockAt(readAloudIndex, locale);
+  };
+
+  const voices = window.speechSynthesis?.getVoices() ?? [];
+  const voiceSel = document.createElement('select');
+  Object.assign(voiceSel.style, {
+    background: '#1C242D',
+    color: '#EEF2F6',
+    border: '1px solid rgba(255,255,255,0.15)',
+    borderRadius: '6px',
+    padding: '3px 6px',
+    fontSize: '12px',
+    maxWidth: '150px',
+  });
+  for (const v of voices.slice(0, 30)) {
+    const opt = document.createElement('option');
+    opt.value = v.voiceURI;
+    opt.textContent = `${v.name} (${v.lang})`;
+    if (v.voiceURI === readAloudVoiceUri) opt.selected = true;
+    voiceSel.appendChild(opt);
+  }
+  voiceSel.onchange = () => {
+    readAloudVoiceUri = voiceSel.value;
+    speakBlockAt(readAloudIndex, locale);
+  };
+
+  const stopBtn = mkBtn('✕', () => stopReadAloud());
+  bar.append(status, prevBtn, toggleBtn, nextBtn, rateSel, voiceSel, stopBtn);
+}
+
+ipcRenderer.on(IPC.READ_ALOUD_TOGGLE, (_e, payload?: { locale?: Locale }) => {
+  const locale = payload?.locale ?? 'vi';
+  if (readAloudActive) {
+    stopReadAloud();
+    return;
+  }
+  if (!('speechSynthesis' in window)) return;
+  readAloudBlocks = collectReadAloudBlocks();
+  if (readAloudBlocks.length === 0) return;
+  readAloudActive = true;
+  readAloudPaused = false;
+  ipcRenderer.send(IPC.READ_ALOUD_STATE_CHANGED, true);
+  speakBlockAt(0, locale);
+});
+
+window.addEventListener('beforeunload', () => {
+  if (readAloudActive) {
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // Ignore
+    }
+  }
 });
 
 // Scroll & dirty form telemetry for Adaptive Eco Engine

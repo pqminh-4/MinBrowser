@@ -1,4 +1,4 @@
-import type { SearchEngineId } from './types';
+import type { SearchEngineId, SiteSearchEngine } from './types';
 
 export interface BangDefinition {
   trigger: string;
@@ -33,6 +33,32 @@ const DOMAIN_RE = /^([a-zA-Z0-9-]+\.)+[a-zA-Z]{2,24}(:\d+)?(\/.*)?$/;
 export function buildSearchUrl(query: string, searchEngine: SearchEngineId = 'google'): string {
   const engine = SEARCH_ENGINES[searchEngine] ?? SEARCH_ENGINES.google;
   return engine.template.replace('{q}', encodeURIComponent(query.trim()));
+}
+
+/**
+ * Builds a Chromium Text Fragment URL (`#:~:text=...`) for Chrome's "Copy link to highlight".
+ */
+export function buildLinkToHighlightUrl(pageUrl: string, selectionText: string): string | null {
+  const cleanText = selectionText.replace(/\s+/g, ' ').trim();
+  if (!cleanText || (!pageUrl.startsWith('http://') && !pageUrl.startsWith('https://'))) return null;
+  try {
+    const u = new URL(pageUrl);
+    u.hash = '';
+    const words = cleanText.split(' ');
+    const encodeFrag = (s: string) =>
+      encodeURIComponent(s).replace(/-/g, '%2D').replace(/,/g, '%2C');
+    let directive: string;
+    if (words.length > 10) {
+      const start = words.slice(0, 5).join(' ');
+      const end = words.slice(-4).join(' ');
+      directive = `${encodeFrag(start)},${encodeFrag(end)}`;
+    } else {
+      directive = encodeFrag(cleanText);
+    }
+    return `${u.toString()}#:~:text=${directive}`;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -79,6 +105,7 @@ export function normalizeUserUrl(rawInput: string, allowMinScheme = false): stri
 export function resolveOmniboxInput(
   rawInput: string,
   searchEngine: SearchEngineId = 'google',
+  customSiteSearches?: SiteSearchEngine[],
 ): { url: string; kind: 'url' | 'search' | 'bang'; bangName?: string } {
   const input = rawInput.trim();
   if (!input) {
@@ -109,6 +136,21 @@ export function resolveOmniboxInput(
         url: bang.template.replace('{q}', encodeURIComponent(query)),
         kind: 'bang',
         bangName: bang.name,
+      };
+    }
+  }
+
+  // Custom Site Search keyword shortcuts like "yt lofi" or "gh solidjs"
+  if (customSiteSearches && customSiteSearches.length > 0 && input.includes(' ')) {
+    const spaceIdx = input.indexOf(' ');
+    const kw = input.slice(0, spaceIdx).toLowerCase();
+    const query = input.slice(spaceIdx + 1).trim();
+    const matched = customSiteSearches.find((s) => s.keyword.toLowerCase() === kw);
+    if (matched && query) {
+      return {
+        url: matched.urlTemplate.replace('{q}', encodeURIComponent(query)).replace('%s', encodeURIComponent(query)),
+        kind: 'bang',
+        bangName: matched.name,
       };
     }
   }

@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   app,
@@ -16,9 +16,12 @@ import {
   extractHostname,
   IPC,
   normalizeUserUrl,
+  type AiProviderId,
   type BrowserSettings,
   type ChromeContextMenuRequest,
   type ClearBrowsingDataOptions,
+  type CollectionItemRecord,
+  type ProfileRecord,
   type SitePermissionDecision,
   type SpeedDialItem,
   type WebPanelItem,
@@ -27,7 +30,10 @@ import {
 import { DownloadManager } from './downloads/DownloadManager';
 import { WidevineManager } from './drm/WidevineManager';
 import { ExtensionManager } from './extensions/ExtensionManager';
+import type { AiQuickAction } from './features/AiSidebarManager';
 import { detectChromiumProfiles, runChromiumImport } from './features/ChromeImporter';
+import { translateTextBatch } from './features/PageTranslator';
+import { runLocalSafetyCheck } from './features/SafetyCheck';
 import { ScreenshotTool } from './features/ScreenshotTool';
 import {
   buildOmniboxContextMenu,
@@ -39,6 +45,7 @@ import {
 } from './menu/ContextMenuBuilder';
 import { ContextMenuManager } from './menu/ContextMenuManager';
 import { PermissionManager } from './permissions/PermissionManager';
+import { parseStartupFlags, ProfileManager } from './profiles/ProfileManager';
 import { registerMinProtocolHandler, registerMinSchemePrivileges } from './protocol/MinProtocol';
 import { assertIpcSender } from './security/IpcGuard';
 import { ShieldManager } from './shield/ShieldManager';
@@ -46,16 +53,24 @@ import { MinDatabase } from './storage/Database';
 import { E2EESyncEngine } from './sync/E2EESyncEngine';
 import { TabManager } from './tabs/TabManager';
 import { PasswordVault } from './vault/PasswordVault';
+import { createWindowsPwaShortcut, openStandalonePwaWindow } from './window/PwaAppWindow';
 import { WindowManager } from './window/WindowManager';
 
 registerMinSchemePrivileges();
+
+const startupFlags = parseStartupFlags(process.argv);
+// Capture root userData BEFORE overriding for separate profile / guest processes
+const rootUserDataDir = app.getPath('userData');
+if (startupFlags.userDataDir) {
+  app.setPath('userData', startupFlags.userDataDir);
+}
 
 app.commandLine.appendSwitch('enable-gpu-rasterization');
 app.commandLine.appendSwitch('enable-zero-copy');
 app.commandLine.appendSwitch('disable-features', 'MetricsReporting,OptimizationHints');
 
-// Enforce Single Instance Lock & open URLs passed from OS / CLI in the active window
-const gotSingleInstanceLock = app.requestSingleInstanceLock();
+// Enforce Single Instance Lock PER userData directory (each profile runs in its own isolated OS process)
+const gotSingleInstanceLock = startupFlags.appUrl ? true : app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
 }
@@ -76,6 +91,7 @@ let widevine: WidevineManager | null = null;
 let vault: PasswordVault | null = null;
 let syncEngine: E2EESyncEngine | null = null;
 let contextMenu: ContextMenuManager | null = null;
+let profileManager: ProfileManager | null = null;
 const screenshotTool = new ScreenshotTool();
 const instances = new Map<string, BrowserInstance>();
 let preloadDir = '';
@@ -166,7 +182,20 @@ function createBrowserWindow(options: { isIncognito?: boolean; initialUrl?: stri
       })();
     },
     isIncognito,
-    restoreSession: !isIncognito && !hasExistingNormalWindow,
+    isGuest: startupFlags.isGuest,
+    profileId: profileManager?.getCurrentProfile().id ?? 'default',
+    profileName: profileManager?.getCurrentProfile().name ?? 'Default',
+    profileColor: profileManager?.getCurrentProfile().avatarColor ?? '#7DA6B8',
+    onShowQrCode: () => {
+      if (instanceRef && !instanceRef.windowManager.chromeView.webContents.isDestroyed()) {
+        instanceRef.windowManager.chromeView.webContents.send(IPC.CONTEXT_MENU_INLINE_PROMPT, {
+          kind: 'show-qr',
+          id: '',
+          currentValue: '',
+        });
+      }
+    },
+    restoreSession: !isIncognito && !startupFlags.isGuest && !hasExistingNormalWindow,
     preloadDir,
     rendererOutDir,
     onChanged: notifyChanged,
@@ -255,6 +284,21 @@ function registerKeyboardShortcuts(): void {
           label: 'Command Palette',
           accelerator: 'CmdOrCtrl+K',
           click: () => sendToFocusedChrome(IPC.SHORTCUT_TOGGLE_COMMAND_PALETTE),
+        },
+        {
+          label: 'Tab Search',
+          accelerator: 'CmdOrCtrl+Shift+A',
+          click: () => sendToFocusedChrome(IPC.SHORTCUT_TAB_SEARCH),
+        },
+        {
+          label: 'Task Manager',
+          accelerator: 'Shift+Escape',
+          click: () => sendToFocusedChrome(IPC.SHORTCUT_TASK_MANAGER),
+        },
+        {
+          label: 'Toggle AI Assistant Sidebar',
+          accelerator: 'Alt+A',
+          click: () => getFocusedInstance()?.tabs.toggleAiSidebar(),
         },
         {
           label: 'Find in Page',
@@ -1601,7 +1645,15 @@ function registerIpcHandlers(): void {
     return [];
   });
 
-  // Content preload lightweight telemetry
+  // Content preload lightweight telemetry & synchronous document_start Farbling
+  ipcMain.on(IPC.SHIELD_GET_PAGE_INIT, (e, url: string) => {
+    try {
+      assertIpcSender(e, 'web', IPC.SHIELD_GET_PAGE_INIT);
+      e.returnValue = shield?.getPageInitScript(url) ?? '';
+    } catch {
+      e.returnValue = '';
+    }
+  });
   ipcMain.on(IPC.CONTENT_SCROLL_SYNC, (e, scrollY: number) => {
     assertIpcSender(e, 'web', IPC.CONTENT_SCROLL_SYNC);
     getInstanceForSender(e.sender)?.tabs.updateTabScroll(e.sender.id, scrollY);
@@ -1609,6 +1661,397 @@ function registerIpcHandlers(): void {
   ipcMain.on(IPC.CONTENT_FORM_DIRTY, (e, isDirty: boolean) => {
     assertIpcSender(e, 'web', IPC.CONTENT_FORM_DIRTY);
     getInstanceForSender(e.sender)?.tabs.updateTabFormDirty(e.sender.id, Boolean(isDirty));
+  });
+
+  // Brave Custom Filter Lists & Manual Rules
+  ipcMain.handle(IPC.SHIELD_CUSTOM_LISTS_GET, (e) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_LISTS_GET);
+    return db?.listCustomFilterLists() ?? [];
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_LISTS_ADD, (e, payload: { name: string; url: string }) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_LISTS_ADD);
+    if (!db) return [];
+    const normalized = normalizeUserUrl(payload.url, false);
+    if (!normalized) return db.listCustomFilterLists();
+    db.addCustomFilterList(payload.name, normalized);
+    void shield?.updateFilterLists();
+    return db.listCustomFilterLists();
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_LISTS_TOGGLE, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_LISTS_TOGGLE);
+    if (!db) return [];
+    const next = db.toggleCustomFilterList(id);
+    void shield?.updateFilterLists();
+    return next;
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_LISTS_REMOVE, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_LISTS_REMOVE);
+    if (!db) return [];
+    const next = db.removeCustomFilterList(id);
+    void shield?.updateFilterLists();
+    return next;
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_RULES_GET, (e) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_RULES_GET);
+    return db?.listCustomNetworkRules() ?? [];
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_RULES_ADD, (e, rule: string) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_RULES_ADD);
+    if (!db) return [];
+    db.addCustomNetworkRule(rule);
+    void shield?.updateFilterLists();
+    return db.listCustomNetworkRules();
+  });
+  ipcMain.handle(IPC.SHIELD_CUSTOM_RULES_REMOVE, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.SHIELD_CUSTOM_RULES_REMOVE);
+    if (!db) return [];
+    const next = db.removeCustomNetworkRule(id);
+    void shield?.updateFilterLists();
+    return next;
+  });
+
+  // Chrome Site Info Popover
+  ipcMain.handle(IPC.SITE_INFO_GET, async (e) => {
+    assertIpcSender(e, 'chrome', IPC.SITE_INFO_GET);
+    return (await getInstanceForSender(e.sender)?.tabs.getActiveSiteInfo()) ?? null;
+  });
+  ipcMain.handle(IPC.SITE_INFO_CLEAR_COOKIES, async (e) => {
+    assertIpcSender(e, 'chrome', IPC.SITE_INFO_CLEAR_COOKIES);
+    return (await getInstanceForSender(e.sender)?.tabs.clearActiveSiteData()) ?? false;
+  });
+  ipcMain.handle(
+    IPC.SITE_INFO_SET_PERMISSION,
+    (e, domain: string, permission: string, decision: SitePermissionDecision | 'ask') => {
+      assertIpcSender(e, 'chrome', IPC.SITE_INFO_SET_PERMISSION);
+      getInstanceForSender(e.sender)?.permissions.setRule(domain, permission, decision);
+      broadcastAll();
+      return true;
+    },
+  );
+  ipcMain.handle(IPC.SITE_INFO_TOGGLE_FORGETFUL, (e, domain?: string) => {
+    assertIpcSender(e, 'privileged', IPC.SITE_INFO_TOGGLE_FORGETFUL);
+    if (domain && db) {
+      const next = !db.getSiteForgetful(domain);
+      db.setSiteForgetful(domain, next);
+      broadcastAll();
+      return next;
+    }
+    return getInstanceForSender(e.sender)?.tabs.toggleActiveSiteForgetful() ?? false;
+  });
+  ipcMain.handle(IPC.SITE_INFO_TOGGLE_SCRIPTS, (e, domain?: string) => {
+    assertIpcSender(e, 'privileged', IPC.SITE_INFO_TOGGLE_SCRIPTS);
+    if (domain && db) {
+      const next = !db.getSiteBlockScripts(domain);
+      db.setSiteBlockScripts(domain, next);
+      broadcastAll();
+      return next;
+    }
+    return getInstanceForSender(e.sender)?.tabs.toggleActiveSiteScripts() ?? false;
+  });
+
+  // Page Translation & Read Aloud
+  ipcMain.handle(IPC.TRANSLATE_TOGGLE_PAGE, (e) => {
+    assertIpcSender(e, 'chrome', IPC.TRANSLATE_TOGGLE_PAGE);
+    getInstanceForSender(e.sender)?.tabs.togglePageTranslate();
+  });
+  ipcMain.handle(IPC.TRANSLATE_BATCH, async (e, texts: string[], targetLang: string) => {
+    assertIpcSender(e, 'web', IPC.TRANSLATE_BATCH);
+    if (!Array.isArray(texts)) return [];
+    return translateTextBatch(texts.slice(0, 120), targetLang || 'vi');
+  });
+  ipcMain.on(IPC.TRANSLATE_STATE_CHANGED, (e, translated: boolean) => {
+    assertIpcSender(e, 'web', IPC.TRANSLATE_STATE_CHANGED);
+    getInstanceForSender(e.sender)?.tabs.setTabTranslatedState(e.sender.id, Boolean(translated));
+  });
+  ipcMain.handle(IPC.READ_ALOUD_TOGGLE, (e) => {
+    assertIpcSender(e, 'chrome', IPC.READ_ALOUD_TOGGLE);
+    getInstanceForSender(e.sender)?.tabs.toggleReadAloud();
+  });
+  ipcMain.on(IPC.READ_ALOUD_STATE_CHANGED, (e, active: boolean) => {
+    assertIpcSender(e, 'web', IPC.READ_ALOUD_STATE_CHANGED);
+    getInstanceForSender(e.sender)?.tabs.setTabReadAloudState(e.sender.id, Boolean(active));
+  });
+
+  // Collections (Edge)
+  ipcMain.handle(IPC.COLLECTION_LIST, (e) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_LIST);
+    return db?.listCollections() ?? [];
+  });
+  ipcMain.handle(IPC.COLLECTION_CREATE, (e, name: string, color?: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_CREATE);
+    if (!db) return [];
+    db.createCollection(name, color);
+    broadcastAll();
+    return db.listCollections();
+  });
+  ipcMain.handle(IPC.COLLECTION_DELETE, (e, id: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_DELETE);
+    if (!db) return [];
+    db.deleteCollection(id);
+    broadcastAll();
+    return db.listCollections();
+  });
+  ipcMain.handle(IPC.COLLECTION_ITEMS_LIST, (e, collectionId: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_ITEMS_LIST);
+    return db?.listCollectionItems(collectionId) ?? [];
+  });
+  ipcMain.handle(
+    IPC.COLLECTION_ITEM_ADD,
+    (
+      e,
+      payload: {
+        collectionId: string;
+        kind: CollectionItemRecord['kind'];
+        title: string;
+        url?: string | null;
+        textContent?: string;
+        note?: string;
+      },
+    ) => {
+      assertIpcSender(e, 'chrome', IPC.COLLECTION_ITEM_ADD);
+      if (!db) return [];
+      db.addCollectionItem(payload);
+      broadcastAll();
+      return db.listCollectionItems(payload.collectionId);
+    },
+  );
+  ipcMain.handle(IPC.COLLECTION_ITEM_DELETE, (e, collectionId: string, itemId: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_ITEM_DELETE);
+    if (!db) return [];
+    db.deleteCollectionItem(itemId);
+    broadcastAll();
+    return db.listCollectionItems(collectionId);
+  });
+  ipcMain.handle(IPC.COLLECTION_OPEN_ALL, (e, collectionId: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_OPEN_ALL);
+    getInstanceForSender(e.sender)?.tabs.openCollectionAsTabGroup(collectionId);
+  });
+  ipcMain.handle(IPC.COLLECTION_EXPORT, async (e, collectionId: string) => {
+    assertIpcSender(e, 'chrome', IPC.COLLECTION_EXPORT);
+    if (!db) return null;
+    const col = db.listCollections().find((c) => c.id === collectionId);
+    if (!col) return null;
+    const items = db.listCollectionItems(collectionId);
+    const lines = [`# ${col.name}`, ''];
+    for (const it of items) {
+      if (it.kind === 'page' && it.url) {
+        lines.push(`- [${it.title}](${it.url})`);
+      } else if (it.kind === 'text') {
+        lines.push(`> ${it.textContent}\n  — *${it.title}*${it.url ? ` (${it.url})` : ''}`);
+      } else {
+        lines.push(`- **${it.title}**: ${it.note || it.textContent}`);
+      }
+    }
+    const safeName = col.name.replace(/[<>:"/\\|?*]+/g, '_').slice(0, 50) || 'collection';
+    const res = await dialog.showSaveDialog({
+      title: 'Export Collection',
+      defaultPath: join(app.getPath('documents'), `${safeName}.md`),
+      filters: [{ name: 'Markdown', extensions: ['md'] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    writeFileSync(res.filePath, lines.join('\n'), 'utf-8');
+    return res.filePath;
+  });
+
+  // Reading List (Chrome / Edge)
+  ipcMain.handle(IPC.READING_LIST_GET, (e) => {
+    assertIpcSender(e, 'chrome', IPC.READING_LIST_GET);
+    return db?.listReadingList() ?? [];
+  });
+  ipcMain.handle(IPC.READING_LIST_ADD, (e, payload: { url: string; title: string; favicon?: string | null }) => {
+    assertIpcSender(e, 'chrome', IPC.READING_LIST_ADD);
+    if (!db || !payload.url.startsWith('http')) return db?.listReadingList() ?? [];
+    db.addReadingListItem({
+      url: payload.url,
+      title: payload.title,
+      domain: extractHostname(payload.url),
+      favicon: payload.favicon ?? null,
+    });
+    broadcastAll();
+    return db.listReadingList();
+  });
+  ipcMain.handle(IPC.READING_LIST_TOGGLE_READ, (e, id: string, isRead: boolean) => {
+    assertIpcSender(e, 'chrome', IPC.READING_LIST_TOGGLE_READ);
+    if (!db) return [];
+    const list = db.setReadingListRead(id, isRead);
+    broadcastAll();
+    return list;
+  });
+  ipcMain.handle(IPC.READING_LIST_REMOVE, (e, id: string) => {
+    assertIpcSender(e, 'chrome', IPC.READING_LIST_REMOVE);
+    if (!db) return [];
+    const list = db.removeReadingListItem(id);
+    broadcastAll();
+    return list;
+  });
+
+  // Custom Site Search Engines
+  ipcMain.handle(IPC.SITE_SEARCH_LIST, (e) => {
+    assertIpcSender(e, 'internal', IPC.SITE_SEARCH_LIST);
+    return db?.listSiteSearchEngines() ?? [];
+  });
+  ipcMain.handle(IPC.SITE_SEARCH_ADD, (e, payload: { name: string; keyword: string; urlTemplate: string }) => {
+    assertIpcSender(e, 'internal', IPC.SITE_SEARCH_ADD);
+    if (!db) return [];
+    db.addSiteSearchEngine(payload);
+    return db.listSiteSearchEngines();
+  });
+  ipcMain.handle(IPC.SITE_SEARCH_REMOVE, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.SITE_SEARCH_REMOVE);
+    return db?.removeSiteSearchEngine(id) ?? [];
+  });
+
+  // Chrome Task Manager & Local Safety Check
+  ipcMain.handle(IPC.TASK_MANAGER_LIST, (e) => {
+    assertIpcSender(e, 'chrome', IPC.TASK_MANAGER_LIST);
+    return getInstanceForSender(e.sender)?.tabs.getTaskManagerRows() ?? [];
+  });
+  ipcMain.handle(IPC.TASK_MANAGER_KILL, (e, pid: number, tabId: string | null) => {
+    assertIpcSender(e, 'chrome', IPC.TASK_MANAGER_KILL);
+    return getInstanceForSender(e.sender)?.tabs.killTaskProcess(pid, tabId) ?? false;
+  });
+  ipcMain.handle(IPC.SAFETY_CHECK_RUN, (e) => {
+    assertIpcSender(e, 'internal', IPC.SAFETY_CHECK_RUN);
+    if (!db || !vault || !extensions) return null;
+    const settings = db.getSettings();
+    const vaultRows = db.listVaultRows();
+    const decryptedVault: Array<{ id: string; origin: string; username: string; password: string }> = [];
+    for (const row of vaultRows) {
+      const revealed = vault.revealPassword(row.id, undefined, false);
+      if (revealed) {
+        decryptedVault.push({
+          id: row.id,
+          origin: row.origin,
+          username: row.username,
+          password: revealed.password,
+        });
+      }
+    }
+    return runLocalSafetyCheck({
+      vaultEntries: decryptedVault,
+      extensions: extensions.list(false),
+      settings,
+      locale: settings.locale,
+    });
+  });
+
+  // Standalone PWA App Mode
+  ipcMain.handle(IPC.PWA_INSTALL_CURRENT, (e, createShortcut = true) => {
+    assertIpcSender(e, 'chrome', IPC.PWA_INSTALL_CURRENT);
+    const inst = getInstanceForSender(e.sender);
+    const snap = inst?.tabs.getSnapshot(false, false);
+    const active = snap?.tabs.find((t) => t.id === snap.activeTabId);
+    if (!inst || !db || !active || !active.url.startsWith('http')) return null;
+    const appRec = db.saveInstalledApp({
+      name: active.title || extractHostname(active.url),
+      url: active.url,
+      domain: extractHostname(active.url),
+      favicon: active.favicon,
+    });
+    if (createShortcut) {
+      createWindowsPwaShortcut(appRec.name, appRec.url);
+    }
+    openStandalonePwaWindow({
+      url: appRec.url,
+      title: appRec.name,
+      shield,
+      permissions: inst.permissions,
+      preloadDir,
+    });
+    return appRec;
+  });
+  ipcMain.handle(IPC.PWA_LIST, (e) => {
+    assertIpcSender(e, 'internal', IPC.PWA_LIST);
+    return db?.listInstalledApps() ?? [];
+  });
+  ipcMain.handle(IPC.PWA_LAUNCH, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.PWA_LAUNCH);
+    const appRec = db?.listInstalledApps().find((a) => a.id === id);
+    const inst = getInstanceForSender(e.sender);
+    if (!appRec) return false;
+    openStandalonePwaWindow({
+      url: appRec.url,
+      title: appRec.name,
+      shield,
+      permissions: inst?.permissions ?? null,
+      preloadDir,
+    });
+    return true;
+  });
+  ipcMain.handle(IPC.PWA_REMOVE, (e, id: string) => {
+    assertIpcSender(e, 'internal', IPC.PWA_REMOVE);
+    return db?.removeInstalledApp(id) ?? [];
+  });
+
+  // Clipboard text write from Chrome overlays (Smart Omnibox answers, QR URL, etc.)
+  ipcMain.handle(IPC.CLIPBOARD_WRITE_TEXT, (e, text: string) => {
+    assertIpcSender(e, 'privileged', IPC.CLIPBOARD_WRITE_TEXT);
+    clipboard.writeText(String(text ?? ''));
+    return true;
+  });
+
+  // Multi-Profile & Guest Mode (Separate OS Processes via --user-data-dir)
+  ipcMain.handle(IPC.PROFILE_LIST, (e) => {
+    assertIpcSender(e, 'chrome', IPC.PROFILE_LIST);
+    return profileManager?.listProfiles() ?? [];
+  });
+  ipcMain.handle(
+    IPC.PROFILE_CREATE,
+    (e, payload: { name: string; avatarColor?: string; avatarIcon?: ProfileRecord['avatarIcon']; launch?: boolean }) => {
+      assertIpcSender(e, 'chrome', IPC.PROFILE_CREATE);
+      if (!profileManager) return null;
+      const created = profileManager.createProfile(payload);
+      if (payload.launch !== false) {
+        profileManager.launchProfileProcess(created.id, process.execPath, app.getAppPath(), app.isPackaged);
+      }
+      return created;
+    },
+  );
+  ipcMain.handle(
+    IPC.PROFILE_UPDATE,
+    (e, id: string, patch: { name?: string; avatarColor?: string; avatarIcon?: ProfileRecord['avatarIcon'] }) => {
+      assertIpcSender(e, 'chrome', IPC.PROFILE_UPDATE);
+      return profileManager?.updateProfile(id, patch) ?? null;
+    },
+  );
+  ipcMain.handle(IPC.PROFILE_DELETE, (e, id: string) => {
+    assertIpcSender(e, 'chrome', IPC.PROFILE_DELETE);
+    return profileManager?.deleteProfile(id) ?? false;
+  });
+  ipcMain.handle(IPC.PROFILE_LAUNCH, (e, id: string) => {
+    assertIpcSender(e, 'chrome', IPC.PROFILE_LAUNCH);
+    return profileManager?.launchProfileProcess(id, process.execPath, app.getAppPath(), app.isPackaged) ?? false;
+  });
+  ipcMain.handle(IPC.PROFILE_LAUNCH_GUEST, (e) => {
+    assertIpcSender(e, 'chrome', IPC.PROFILE_LAUNCH_GUEST);
+    return profileManager?.launchGuestProcess(process.execPath, app.getAppPath(), app.isPackaged) ?? false;
+  });
+
+  // Web-Authenticated AI Assistant Sidebar (Gemini / ChatGPT / Claude)
+  ipcMain.handle(IPC.AI_SIDEBAR_TOGGLE, (e, forceOpen?: boolean) => {
+    assertIpcSender(e, 'chrome', IPC.AI_SIDEBAR_TOGGLE);
+    getInstanceForSender(e.sender)?.tabs.toggleAiSidebar(forceOpen);
+    return true;
+  });
+  ipcMain.handle(IPC.AI_SIDEBAR_SET_PROVIDER, (e, provider: AiProviderId) => {
+    assertIpcSender(e, 'chrome', IPC.AI_SIDEBAR_SET_PROVIDER);
+    getInstanceForSender(e.sender)?.tabs.setAiProvider(provider);
+    return true;
+  });
+  ipcMain.handle(IPC.AI_SIDEBAR_ACTION, async (e, action: AiQuickAction) => {
+    assertIpcSender(e, 'chrome', IPC.AI_SIDEBAR_ACTION);
+    return (await getInstanceForSender(e.sender)?.tabs.runAiPageAction(action)) ?? {
+      injected: false,
+      copiedToClipboard: false,
+    };
+  });
+  ipcMain.handle(IPC.AI_SIDEBAR_RELOAD, (e) => {
+    assertIpcSender(e, 'chrome', IPC.AI_SIDEBAR_RELOAD);
+    getInstanceForSender(e.sender)?.tabs.reloadAiSidebar();
+  });
+  ipcMain.handle(IPC.AI_SIDEBAR_PROMOTE, (e) => {
+    assertIpcSender(e, 'chrome', IPC.AI_SIDEBAR_PROMOTE);
+    getInstanceForSender(e.sender)?.tabs.promoteAiSidebarToTab();
   });
 }
 
@@ -1634,6 +2077,8 @@ if (gotSingleInstanceLock) {
     preloadDir = join(__dirname, '../preload');
     rendererOutDir = join(__dirname, '../renderer');
 
+    profileManager = new ProfileManager(rootUserDataDir, startupFlags.profileId, startupFlags.isGuest);
+
     registerMinProtocolHandler(rendererOutDir);
 
     widevine = new WidevineManager();
@@ -1648,6 +2093,18 @@ if (gotSingleInstanceLock) {
       () => getFocusedInstance()?.tabs.getSettings() ?? db!.getSettings(),
       broadcastAll,
     );
+
+    // Standalone PWA App Window launch (`--app=https://...`)
+    if (startupFlags.appUrl) {
+      const pwaPermissions = new PermissionManager(db, false, () => {}, () => db!.getSettings().locale);
+      openStandalonePwaWindow({
+        url: startupFlags.appUrl,
+        shield,
+        permissions: pwaPermissions,
+        preloadDir,
+      });
+      return;
+    }
 
     extensions = new ExtensionManager(dataDir, db, broadcastAll);
     vault = new PasswordVault(db, broadcastAll);
@@ -1671,7 +2128,7 @@ if (gotSingleInstanceLock) {
 
     registerIpcHandlers();
     registerKeyboardShortcuts();
-    const initialUrl = extractUrlFromArgv(process.argv);
+    const initialUrl = startupFlags.initialUrl ?? extractUrlFromArgv(process.argv);
     createBrowserWindow({ isIncognito: false, initialUrl: initialUrl ?? undefined });
   });
 
@@ -1686,6 +2143,17 @@ if (gotSingleInstanceLock) {
     }
     shield?.dispose();
     db?.close();
+  });
+
+  app.on('will-quit', () => {
+    // Wipe temporary Guest Mode profile directory completely on exit
+    if (startupFlags.isGuest && startupFlags.userDataDir) {
+      try {
+        rmSync(startupFlags.userDataDir, { recursive: true, force: true });
+      } catch {
+        // Ignore locked files on OS teardown
+      }
+    }
   });
 
   app.on('window-all-closed', () => {

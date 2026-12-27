@@ -1,11 +1,20 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import {
   IPC,
+  type AiProviderId,
   type BrowserSettings,
   type BrowserSnapshot,
   type ChromeContextMenuRequest,
+  type CollectionItemRecord,
+  type CollectionRecord,
+  type DownloadActionResult,
+  type InstalledPwaApp,
   type OmniboxSuggestion,
+  type ProfileRecord,
+  type ReadingListItem,
+  type SiteInfoSnapshot,
   type SitePermissionDecision,
+  type TaskManagerRow,
   type WebPanelItem,
   type Workspace,
 } from '@minbrowser/shared';
@@ -32,12 +41,22 @@ const chromeApi = {
     ipcRenderer.on(IPC.SHORTCUT_FIND_IN_PAGE, listener);
     return () => ipcRenderer.removeListener(IPC.SHORTCUT_FIND_IN_PAGE, listener);
   },
+  onTabSearch: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on(IPC.SHORTCUT_TAB_SEARCH, listener);
+    return () => ipcRenderer.removeListener(IPC.SHORTCUT_TAB_SEARCH, listener);
+  },
+  onTaskManager: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on(IPC.SHORTCUT_TASK_MANAGER, listener);
+    return () => ipcRenderer.removeListener(IPC.SHORTCUT_TASK_MANAGER, listener);
+  },
   onInlinePrompt: (
-    cb: (payload: { kind: 'rename-workspace' | 'rename-group'; id: string; currentValue: string }) => void,
+    cb: (payload: { kind: 'rename-workspace' | 'rename-group' | 'show-qr'; id: string; currentValue: string }) => void,
   ) => {
     const listener = (
       _e: Electron.IpcRendererEvent,
-      payload: { kind: 'rename-workspace' | 'rename-group'; id: string; currentValue: string },
+      payload: { kind: 'rename-workspace' | 'rename-group' | 'show-qr'; id: string; currentValue: string },
     ) => cb(payload);
     ipcRenderer.on(IPC.CONTEXT_MENU_INLINE_PROMPT, listener);
     return () => ipcRenderer.removeListener(IPC.CONTEXT_MENU_INLINE_PROMPT, listener);
@@ -136,6 +155,90 @@ const chromeApi = {
     ipcRenderer.invoke(IPC.SETTINGS_UPDATE, patch),
   toggleBookmark: (payload: { title: string; url: string; favicon: string | null }): Promise<boolean> =>
     ipcRenderer.invoke(IPC.BOOKMARK_TOGGLE, payload),
+
+  // Site Info, Translate & Read Aloud
+  getSiteInfo: (): Promise<SiteInfoSnapshot | null> => ipcRenderer.invoke(IPC.SITE_INFO_GET),
+  clearSiteCookies: (): Promise<boolean> => ipcRenderer.invoke(IPC.SITE_INFO_CLEAR_COOKIES),
+  setSitePermission: (domain: string, permission: string, decision: SitePermissionDecision | 'ask') =>
+    ipcRenderer.invoke(IPC.SITE_INFO_SET_PERMISSION, domain, permission, decision),
+  toggleSiteForgetful: (): Promise<boolean> => ipcRenderer.invoke(IPC.SITE_INFO_TOGGLE_FORGETFUL),
+  toggleSiteScripts: (): Promise<boolean> => ipcRenderer.invoke(IPC.SITE_INFO_TOGGLE_SCRIPTS),
+  toggleTranslatePage: () => ipcRenderer.invoke(IPC.TRANSLATE_TOGGLE_PAGE),
+  toggleReadAloud: () => ipcRenderer.invoke(IPC.READ_ALOUD_TOGGLE),
+
+  // Downloads Flyout controls
+  pauseDownload: (id: string) => ipcRenderer.invoke(IPC.DOWNLOAD_PAUSE, id),
+  resumeDownload: (id: string) => ipcRenderer.invoke(IPC.DOWNLOAD_RESUME, id),
+  cancelDownload: (id: string) => ipcRenderer.invoke(IPC.DOWNLOAD_CANCEL, id),
+  retryDownload: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.DOWNLOAD_RETRY, id),
+  openDownloadFile: (id: string): Promise<DownloadActionResult> =>
+    ipcRenderer.invoke(IPC.DOWNLOAD_OPEN_FILE, id),
+  showDownloadInFolder: (id: string): Promise<DownloadActionResult> =>
+    ipcRenderer.invoke(IPC.DOWNLOAD_SHOW_IN_FOLDER, id),
+
+  // Collections & Reading List
+  listCollections: (): Promise<CollectionRecord[]> => ipcRenderer.invoke(IPC.COLLECTION_LIST),
+  createCollection: (name: string, color?: string): Promise<CollectionRecord[]> =>
+    ipcRenderer.invoke(IPC.COLLECTION_CREATE, name, color),
+  deleteCollection: (id: string): Promise<CollectionRecord[]> =>
+    ipcRenderer.invoke(IPC.COLLECTION_DELETE, id),
+  listCollectionItems: (collectionId: string): Promise<CollectionItemRecord[]> =>
+    ipcRenderer.invoke(IPC.COLLECTION_ITEMS_LIST, collectionId),
+  addCollectionItem: (payload: {
+    collectionId: string;
+    kind: CollectionItemRecord['kind'];
+    title: string;
+    url?: string | null;
+    textContent?: string;
+    note?: string;
+  }): Promise<CollectionItemRecord[]> => ipcRenderer.invoke(IPC.COLLECTION_ITEM_ADD, payload),
+  deleteCollectionItem: (collectionId: string, itemId: string): Promise<CollectionItemRecord[]> =>
+    ipcRenderer.invoke(IPC.COLLECTION_ITEM_DELETE, collectionId, itemId),
+  openCollectionAll: (collectionId: string) => ipcRenderer.invoke(IPC.COLLECTION_OPEN_ALL, collectionId),
+  exportCollection: (collectionId: string): Promise<string | null> =>
+    ipcRenderer.invoke(IPC.COLLECTION_EXPORT, collectionId),
+
+  listReadingList: (): Promise<ReadingListItem[]> => ipcRenderer.invoke(IPC.READING_LIST_GET),
+  addToReadingList: (payload: { url: string; title: string; favicon?: string | null }): Promise<ReadingListItem[]> =>
+    ipcRenderer.invoke(IPC.READING_LIST_ADD, payload),
+  toggleReadingListRead: (id: string, isRead: boolean): Promise<ReadingListItem[]> =>
+    ipcRenderer.invoke(IPC.READING_LIST_TOGGLE_READ, id, isRead),
+  removeReadingListItem: (id: string): Promise<ReadingListItem[]> =>
+    ipcRenderer.invoke(IPC.READING_LIST_REMOVE, id),
+
+  // Task Manager, PWA App Mode, Clipboard
+  listTaskManager: (): Promise<TaskManagerRow[]> => ipcRenderer.invoke(IPC.TASK_MANAGER_LIST),
+  killTaskProcess: (pid: number, tabId: string | null): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.TASK_MANAGER_KILL, pid, tabId),
+  installCurrentAsPwa: (createShortcut = true): Promise<InstalledPwaApp | null> =>
+    ipcRenderer.invoke(IPC.PWA_INSTALL_CURRENT, createShortcut),
+  copyText: (text: string): Promise<boolean> => ipcRenderer.invoke(IPC.CLIPBOARD_WRITE_TEXT, text),
+
+  // Multi-Profile & Guest Mode
+  listProfiles: (): Promise<ProfileRecord[]> => ipcRenderer.invoke(IPC.PROFILE_LIST),
+  createProfile: (payload: {
+    name: string;
+    avatarColor?: string;
+    avatarIcon?: ProfileRecord['avatarIcon'];
+    launch?: boolean;
+  }): Promise<ProfileRecord | null> => ipcRenderer.invoke(IPC.PROFILE_CREATE, payload),
+  updateProfile: (
+    id: string,
+    patch: { name?: string; avatarColor?: string; avatarIcon?: ProfileRecord['avatarIcon'] },
+  ): Promise<ProfileRecord | null> => ipcRenderer.invoke(IPC.PROFILE_UPDATE, id, patch),
+  deleteProfile: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.PROFILE_DELETE, id),
+  launchProfile: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.PROFILE_LAUNCH, id),
+  launchGuest: (): Promise<boolean> => ipcRenderer.invoke(IPC.PROFILE_LAUNCH_GUEST),
+
+  // Web-Authenticated AI Assistant Sidebar
+  toggleAiSidebar: (forceOpen?: boolean) => ipcRenderer.invoke(IPC.AI_SIDEBAR_TOGGLE, forceOpen),
+  setAiProvider: (provider: AiProviderId) => ipcRenderer.invoke(IPC.AI_SIDEBAR_SET_PROVIDER, provider),
+  runAiAction: (action: 'summarize' | 'explain-selection' | 'ask-page'): Promise<{
+    injected: boolean;
+    copiedToClipboard: boolean;
+  }> => ipcRenderer.invoke(IPC.AI_SIDEBAR_ACTION, action),
+  reloadAiSidebar: () => ipcRenderer.invoke(IPC.AI_SIDEBAR_RELOAD),
+  promoteAiSidebar: () => ipcRenderer.invoke(IPC.AI_SIDEBAR_PROMOTE),
 };
 
 export type MinChromeApi = typeof chromeApi;

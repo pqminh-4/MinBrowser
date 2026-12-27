@@ -154,6 +154,7 @@ function createTestTabManager(dir: string) {
     getTabBlockedCount: vi.fn(() => 0),
     getScriptletForUrl: vi.fn(() => ''),
     tryHttpsUpgradeFallback: vi.fn(() => null),
+    isForgetfulForDomain: vi.fn(() => false),
     getStats: vi.fn(() => ({
       totalBlocked: 0,
       sessionBlocked: 0,
@@ -171,7 +172,14 @@ function createTestTabManager(dir: string) {
     })),
   };
   const downloads = { attachToSession: vi.fn(), list: vi.fn(() => []), getActiveCount: vi.fn(() => 0) };
-  const permissions = { attachToSession: vi.fn(), getPending: vi.fn(() => null) };
+  const permissions = {
+    attachToSession: vi.fn(),
+    getPending: vi.fn(() => null),
+    getPendingForWebContents: vi.fn(() => null),
+    clearForWebContents: vi.fn(() => false),
+    clearForNavigation: vi.fn(() => false),
+    getDomainPermissionsSummary: vi.fn(() => []),
+  };
   const extensions = { attachToSession: vi.fn(async () => {}), list: vi.fn(() => []) };
   const widevine = { isReady: vi.fn(() => false), getStatus: vi.fn(() => ({ ready: false, version: null, source: 'unavailable', supportedServices: [] })) };
   const vault = { clearPendingSaveForTab: vi.fn(), listSummaries: vi.fn(() => []), getPendingSavePrompt: vi.fn(() => null), getStatus: vi.fn(() => ({ locked: false, dpapiAvailable: true })) };
@@ -313,6 +321,11 @@ describe('TabManager core invariants', () => {
     expect(db.getWebPanels().some((p) => p.id === added.id)).toBe(true);
     tm.removeWebPanel(added.id);
     expect(db.getWebPanels().some((p) => p.id === added.id)).toBe(false);
+
+    // Smart Omnibox calculator suggestion
+    const suggestions = tm.getOmniboxSuggestions('245 * 18');
+    expect(suggestions[0]?.kind).toBe('calc');
+    expect(suggestions[0]?.copyValue).toBe('4,410');
 
     // view-source: URL stays intact through omnibox navigation
     tm.navigateActive('view-source:https://example.com');

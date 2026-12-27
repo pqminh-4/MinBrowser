@@ -9,6 +9,134 @@ export type LayoutMode = 'vertical' | 'horizontal';
 export type Locale = 'vi' | 'en';
 export type SearchEngineId = 'google' | 'duckduckgo' | 'bing' | 'brave';
 export type NewTabWallpaper = 'nordic-mist' | 'matte' | 'subtle-grain';
+export type FingerprintProtectionLevel = 'off' | 'standard' | 'strict';
+export type AiProviderId = 'gemini' | 'chatgpt' | 'claude';
+
+export interface AiSidebarState {
+  open: boolean;
+  provider: AiProviderId;
+  isLoading: boolean;
+}
+
+export interface CustomFilterListRecord {
+  id: string;
+  name: string;
+  url: string;
+  enabled: boolean;
+  ruleCount: number;
+  updatedAt: number | null;
+}
+
+export interface CustomNetworkRuleRecord {
+  id: string;
+  rule: string;
+  enabled: boolean;
+  createdAt: number;
+}
+
+export interface SiteInfoSnapshot {
+  url: string;
+  domain: string;
+  origin: string;
+  protocol: string;
+  isSecure: boolean;
+  isInternal: boolean;
+  certificateIssuer: string | null;
+  certificateValidTo: number | null;
+  cookieCount: number;
+  permissions: Array<{ permission: string; label: string; decision: SitePermissionDecision | 'ask' }>;
+  isForgetful: boolean;
+  isScriptsBlocked: boolean;
+  isShieldEnabled: boolean;
+  zoomFactor: number;
+  isDarkMode: boolean;
+}
+
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  color: string;
+  itemCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CollectionItemRecord {
+  id: string;
+  collectionId: string;
+  kind: 'page' | 'text' | 'note';
+  title: string;
+  url: string | null;
+  textContent: string;
+  note: string;
+  sortOrder: number;
+  createdAt: number;
+}
+
+export interface ReadingListItem {
+  id: string;
+  url: string;
+  title: string;
+  domain: string;
+  favicon: string | null;
+  isRead: boolean;
+  addedAt: number;
+  readAt: number | null;
+}
+
+export interface SiteSearchEngine {
+  id: string;
+  name: string;
+  keyword: string;
+  urlTemplate: string;
+}
+
+export interface InstalledPwaApp {
+  id: string;
+  name: string;
+  url: string;
+  domain: string;
+  favicon: string | null;
+  createdAt: number;
+}
+
+export interface ProfileRecord {
+  id: string;
+  name: string;
+  avatarColor: string;
+  avatarIcon: 'user' | 'briefcase' | 'sparkles' | 'code' | 'book' | 'globe';
+  dataDir: string;
+  isDefault: boolean;
+  createdAt: number;
+}
+
+export interface TaskManagerRow {
+  pid: number;
+  type: string;
+  title: string;
+  url: string;
+  tabId: string | null;
+  cpuPercent: number;
+  memoryMB: number;
+}
+
+export interface SafetyCheckReport {
+  checkedAt: number;
+  score: number;
+  weakPasswords: Array<{ id: string; domain: string; username: string; reason: string }>;
+  reusedPasswords: Array<{ domain: string; username: string; reuseCount: number }>;
+  riskyExtensions: Array<{ id: string; name: string; reasons: string[] }>;
+  shieldIssues: string[];
+  totalVaultCount: number;
+  totalExtensionsCount: number;
+}
+
+export interface RecentlyClosedTabItem {
+  url: string;
+  title: string;
+  workspaceId: string;
+  closedAt: number;
+}
 
 export const GROUP_COLOR_SWATCHES: ReadonlyArray<{ name: string; color: string }> = [
   { name: 'Glacier Slate', color: '#7DA6B8' },
@@ -61,6 +189,10 @@ export interface TabState {
   isShieldEnabled: boolean;
   hasFormDirty?: boolean;
   hasActiveMediaCapture?: boolean;
+  isTranslated?: boolean;
+  isReadAloudActive?: boolean;
+  thumbnailDataUrl?: string | null;
+  httpStatusCode?: number | null;
 }
 
 export interface CustomCosmeticRule {
@@ -118,7 +250,14 @@ export interface PendingSaveCredential {
 
 export type SyncBackendMode = 'disabled' | 'local-folder' | 'webdav';
 
-export type SyncTombstoneEntity = 'bookmark' | 'speed_dial' | 'custom_cosmetic' | 'vault' | 'note';
+export type SyncTombstoneEntity =
+  | 'bookmark'
+  | 'speed_dial'
+  | 'custom_cosmetic'
+  | 'vault'
+  | 'note'
+  | 'collection'
+  | 'reading_list';
 
 export interface SyncTombstoneRecord {
   entityType: SyncTombstoneEntity;
@@ -326,6 +465,7 @@ export interface SitePermissionRule {
 export interface PendingPermissionRequest {
   id: string;
   domain: string;
+  origin?: string;
   permission: string;
   label: string;
 }
@@ -335,6 +475,8 @@ export interface SiteRulesOverview {
   customCosmetics: CustomCosmeticRule[];
   siteZooms: Array<{ domain: string; zoomFactor: number }>;
   siteDarkModes: string[];
+  forgetfulSites: string[];
+  scriptBlockedSites: string[];
 }
 
 export interface ClearBrowsingDataOptions {
@@ -378,12 +520,14 @@ export interface ImportResult {
 
 export interface OmniboxSuggestion {
   id: string;
-  kind: 'tab' | 'bookmark' | 'history' | 'url' | 'search' | 'bang';
+  kind: 'tab' | 'bookmark' | 'history' | 'url' | 'search' | 'bang' | 'calc' | 'unit' | 'color';
   title: string;
   subtitle: string;
   url: string;
   tabId?: string;
   badge?: string;
+  swatchColor?: string;
+  copyValue?: string;
 }
 
 export interface BlockedItemRecord {
@@ -432,6 +576,7 @@ export interface BrowserSettings {
   layoutMode: LayoutMode;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  sidebarAutoHide: boolean;
   locale: Locale;
   searchEngine: SearchEngineId;
   showBookmarksBar: boolean;
@@ -444,6 +589,12 @@ export interface BrowserSettings {
   shieldHttpsOnly: boolean;
   shieldBlockCookies: boolean;
   shieldYoutubeScriptlets: boolean;
+  shieldFingerprintLevel: FingerprintProtectionLevel;
+  shieldDebounceUrls: boolean;
+  shieldGpcEnabled: boolean;
+  shieldBlockThirdPartyCookies: boolean;
+  shieldForgetfulGlobal: boolean;
+  translateTargetLang: string;
   newTabWallpaper: NewTabWallpaper;
   newTabShowClock: boolean;
   newTabShowSpeedDial: boolean;
@@ -462,6 +613,10 @@ export interface WebPanelItem {
 
 export interface BrowserSnapshot {
   isIncognito: boolean;
+  isGuest: boolean;
+  profileId: string;
+  profileName: string;
+  profileColor: string;
   appVersion: string;
   workspaces: Workspace[];
   activeWorkspaceId: string;
@@ -471,6 +626,7 @@ export interface BrowserSnapshot {
   splitTabId: string | null;
   splitRatio: number;
   peek: PeekPreviewState;
+  aiSidebar: AiSidebarState;
   activeWebPanelId: string | null;
   webPanels: WebPanelItem[];
   settings: BrowserSettings;
@@ -485,6 +641,9 @@ export interface BrowserSnapshot {
   findState: FindInPageState;
   widevine: WidevineStatus;
   bookmarksBarItems: BookmarkEntry[];
+  readingListUnreadCount: number;
+  collectionsCount: number;
+  recentlyClosedTabs: RecentlyClosedTabItem[];
   isMaximized: boolean;
   isFullscreen: boolean;
 }
@@ -495,6 +654,7 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
   layoutMode: 'vertical',
   sidebarCollapsed: false,
   sidebarWidth: 236,
+  sidebarAutoHide: false,
   locale: 'vi',
   searchEngine: 'google',
   showBookmarksBar: false,
@@ -507,6 +667,12 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
   shieldHttpsOnly: true,
   shieldBlockCookies: true,
   shieldYoutubeScriptlets: true,
+  shieldFingerprintLevel: 'standard',
+  shieldDebounceUrls: true,
+  shieldGpcEnabled: true,
+  shieldBlockThirdPartyCookies: false,
+  shieldForgetfulGlobal: false,
+  translateTargetLang: 'vi',
   newTabWallpaper: 'nordic-mist',
   newTabShowClock: true,
   newTabShowSpeedDial: true,

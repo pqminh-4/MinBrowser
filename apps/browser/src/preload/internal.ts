@@ -6,16 +6,21 @@ import {
   type BrowserSnapshot,
   type ChromeContextMenuRequest,
   type ClearBrowsingDataOptions,
+  type CustomFilterListRecord,
+  type CustomNetworkRuleRecord,
   type DetectedBrowserProfile,
   type DownloadActionResult,
   type DownloadItemRecord,
   type ExtensionRecord,
   type HistoryEntry,
   type ImportResult,
+  type InstalledPwaApp,
   type NoteRecord,
+  type SafetyCheckReport,
   type ScreenshotCapturePayload,
   type SitePermissionRule,
   type SiteRulesOverview,
+  type SiteSearchEngine,
   type SpeedDialItem,
   type SyncBackendMode,
   type SyncConfig,
@@ -157,6 +162,35 @@ const internalApi = {
     ipcRenderer.invoke(IPC.SITE_RULES_RESET_ZOOM, domain),
   removeSiteDarkMode: (domain: string): Promise<SiteRulesOverview> =>
     ipcRenderer.invoke(IPC.SITE_RULES_REMOVE_DARK, domain),
+  toggleSiteForgetfulForDomain: (domain: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.SITE_INFO_TOGGLE_FORGETFUL, domain),
+  toggleSiteScriptsForDomain: (domain: string): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.SITE_INFO_TOGGLE_SCRIPTS, domain),
+  listCustomFilterLists: (): Promise<CustomFilterListRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_LISTS_GET),
+  addCustomFilterList: (payload: { name: string; url: string }): Promise<CustomFilterListRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_LISTS_ADD, payload),
+  toggleCustomFilterList: (id: string): Promise<CustomFilterListRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_LISTS_TOGGLE, id),
+  removeCustomFilterList: (id: string): Promise<CustomFilterListRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_LISTS_REMOVE, id),
+  listCustomNetworkRules: (): Promise<CustomNetworkRuleRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_RULES_GET),
+  addCustomNetworkRule: (rule: string): Promise<CustomNetworkRuleRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_RULES_ADD, rule),
+  removeCustomNetworkRule: (id: string): Promise<CustomNetworkRuleRecord[]> =>
+    ipcRenderer.invoke(IPC.SHIELD_CUSTOM_RULES_REMOVE, id),
+  listSiteSearchEngines: (): Promise<SiteSearchEngine[]> =>
+    ipcRenderer.invoke(IPC.SITE_SEARCH_LIST),
+  addSiteSearchEngine: (payload: { name: string; keyword: string; urlTemplate: string }): Promise<SiteSearchEngine[]> =>
+    ipcRenderer.invoke(IPC.SITE_SEARCH_ADD, payload),
+  removeSiteSearchEngine: (id: string): Promise<SiteSearchEngine[]> =>
+    ipcRenderer.invoke(IPC.SITE_SEARCH_REMOVE, id),
+  listInstalledPwaApps: (): Promise<InstalledPwaApp[]> => ipcRenderer.invoke(IPC.PWA_LIST),
+  launchInstalledPwaApp: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.PWA_LAUNCH, id),
+  removeInstalledPwaApp: (id: string): Promise<InstalledPwaApp[]> =>
+    ipcRenderer.invoke(IPC.PWA_REMOVE, id),
+  runSafetyCheck: (): Promise<SafetyCheckReport | null> => ipcRenderer.invoke(IPC.SAFETY_CHECK_RUN),
   clearBrowsingData: (opts: ClearBrowsingDataOptions): Promise<boolean> =>
     ipcRenderer.invoke(IPC.PRIVACY_CLEAR_DATA, opts),
   detectBrowsers: (): Promise<DetectedBrowserProfile[]> => ipcRenderer.invoke(IPC.IMPORTER_DETECT),

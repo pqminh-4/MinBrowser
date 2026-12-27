@@ -9,10 +9,12 @@ import {
   type Component,
 } from 'solid-js';
 import {
+  AppWindow,
   ArrowLeft,
   ArrowLeftRight,
   ArrowRight,
   Bookmark,
+  BookMarked,
   BookOpen,
   Briefcase,
   Camera,
@@ -32,6 +34,8 @@ import {
   Globe,
   History,
   KeyRound,
+  Languages,
+  Layers,
   LayoutPanelLeft,
   Loader2,
   Lock,
@@ -47,6 +51,7 @@ import {
   Play,
   Plus,
   Puzzle,
+  QrCode,
   RefreshCw,
   Search,
   Send,
@@ -69,6 +74,7 @@ import {
   getDict,
   GROUP_COLOR_SWATCHES,
   normalizeUserUrl,
+  type AiProviderId,
   type BrowserSnapshot,
   type TabState,
   type WebPanelItem,
@@ -79,6 +85,10 @@ import { Overlays, type OverlayKind } from './Overlays';
 
 const FALLBACK_SNAPSHOT: BrowserSnapshot = {
   isIncognito: false,
+  isGuest: false,
+  profileId: 'default',
+  profileName: 'Default',
+  profileColor: '#7DA6B8',
   appVersion: '0.1.0',
   workspaces: [
     { id: 'ws-work', name: 'Công việc', icon: 'briefcase', accentColor: '#7DA6B8', partition: 'persist:ws-work', sortOrder: 0 },
@@ -90,6 +100,7 @@ const FALLBACK_SNAPSHOT: BrowserSnapshot = {
   splitTabId: null,
   splitRatio: 0.5,
   peek: { open: false, url: '', title: '', isLoading: false },
+  aiSidebar: { open: false, provider: 'gemini', isLoading: false },
   activeWebPanelId: null,
   webPanels: DEFAULT_WEB_PANELS,
   settings: DEFAULT_SETTINGS,
@@ -124,6 +135,9 @@ const FALLBACK_SNAPSHOT: BrowserSnapshot = {
   findState: { open: false, query: '', activeMatchOrdinal: 0, matches: 0, matchCase: false },
   widevine: { supported: false, ready: false, version: null, statusText: '' },
   bookmarksBarItems: [],
+  readingListUnreadCount: 0,
+  collectionsCount: 0,
+  recentlyClosedTabs: [],
   isMaximized: false,
   isFullscreen: false,
 };
@@ -137,6 +151,33 @@ export const ChromeApp: Component = () => {
   const [overlay, setOverlay] = createSignal<OverlayKind>(null);
   const [overlayInitialQuery, setOverlayInitialQuery] = createSignal('');
   const [findInputValue, setFindInputValue] = createSignal('');
+  const [aiStatusMsg, setAiStatusMsg] = createSignal('');
+  const [hoveredTab, setHoveredTab] = createSignal<{ tab: TabState; x: number; y: number } | null>(null);
+  let hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  let aiStatusTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleTabHover = (tab: TabState, el: HTMLElement) => {
+    if (hoverTimer) clearTimeout(hoverTimer);
+    hoverTimer = setTimeout(() => {
+      const rect = el.getBoundingClientRect();
+      setHoveredTab({ tab, x: rect.right + 10, y: Math.min(window.innerHeight - 210, Math.max(48, rect.top)) });
+    }, 360);
+  };
+  const clearTabHover = () => {
+    if (hoverTimer) {
+      clearTimeout(hoverTimer);
+      hoverTimer = null;
+    }
+    setHoveredTab(null);
+  };
+
+  const triggerAiAction = async (action: 'summarize' | 'explain-selection' | 'ask-page') => {
+    const res = await api.runAiAction(action);
+    const msg = res.injected ? dict().aiSidebar.injectedNotice : dict().aiSidebar.copiedFallback;
+    setAiStatusMsg(msg);
+    if (aiStatusTimer) clearTimeout(aiStatusTimer);
+    aiStatusTimer = setTimeout(() => setAiStatusMsg(''), 3400);
+  };
   const [inlinePrompt, setInlinePrompt] = createSignal<{
     kind: 'rename-workspace' | 'rename-group';
     id: string;
@@ -302,7 +343,19 @@ export const ChromeApp: Component = () => {
         findInputRef?.select();
       });
     });
+    const offTabSearch = api.onTabSearch(() => {
+      if (overlay() === 'tab-search') closeOverlay();
+      else openOverlay('tab-search');
+    });
+    const offTaskMgr = api.onTaskManager(() => {
+      if (overlay() === 'task-manager') closeOverlay();
+      else openOverlay('task-manager');
+    });
     const offInlinePrompt = api.onInlinePrompt((p) => {
+      if (p.kind === 'show-qr') {
+        openOverlay('qr');
+        return;
+      }
       setInlinePrompt({ kind: p.kind, id: p.id, value: p.currentValue });
       queueMicrotask(() => {
         inlineInputRef?.focus();
@@ -335,7 +388,11 @@ export const ChromeApp: Component = () => {
       offOmnibox();
       offCmd();
       offFind();
+      offTabSearch();
+      offTaskMgr();
       offInlinePrompt();
+      if (hoverTimer) clearTimeout(hoverTimer);
+      if (aiStatusTimer) clearTimeout(aiStatusTimer);
       window.removeEventListener('keydown', onKey);
     });
   });
@@ -538,7 +595,12 @@ export const ChromeApp: Component = () => {
         setDragOverTabId(null);
         setDragOverGroupId(null);
       }}
-      onClick={() => void api.activateTab(tab.id)}
+      onClick={() => {
+        clearTabHover();
+        void api.activateTab(tab.id);
+      }}
+      onMouseEnter={(e) => scheduleTabHover(tab, e.currentTarget)}
+      onMouseLeave={clearTabHover}
       onMouseDown={(e) => {
         if (e.button === 1) {
           e.preventDefault();
@@ -618,8 +680,10 @@ export const ChromeApp: Component = () => {
     </div>
   );
 
+  const isSidebarNarrow = () => settings().sidebarCollapsed || settings().sidebarAutoHide;
+
   const renderOmniboxPill = (wide = false) => (
-    <button
+    <div
       class="url-pill topbar-omnibox no-drag"
       classList={{ wide }}
       onClick={() =>
@@ -631,20 +695,43 @@ export const ChromeApp: Component = () => {
       }}
       title={`${displayAddress()} (Ctrl+L)`}
     >
-      <Show
-        when={activeTab() && activeTab()!.url !== 'min://newtab' && activeTab()!.url !== 'min://newtab/'}
-        fallback={<Search size={12} color="var(--text-muted)" />}
+      <button
+        class="omnibox-site-btn"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (overlay() === 'site-info') closeOverlay();
+          else openOverlay('site-info');
+        }}
+        title={dict().siteInfo.title}
       >
         <Show
-          when={activeTab()!.url.startsWith('http://')}
-          fallback={<Lock size={12} color="var(--text-muted)" />}
+          when={activeTab() && activeTab()!.url !== 'min://newtab' && activeTab()!.url !== 'min://newtab/'}
+          fallback={<Search size={12} color="var(--text-muted)" />}
         >
-          <Globe size={12} color="var(--text-muted)" />
+          <Show
+            when={activeTab()!.url.startsWith('http://')}
+            fallback={<Lock size={12} color="var(--status-ok)" />}
+          >
+            <Globe size={12} color="var(--status-warn)" />
+          </Show>
         </Show>
-      </Show>
+      </button>
       <span class="url-pill-text">{displayAddress()}</span>
+      <Show when={activeTab()?.httpStatusCode && activeTab()!.httpStatusCode! >= 400}>
+        <button
+          class="wayback-mini-chip"
+          onClick={(e) => {
+            e.stopPropagation();
+            const curUrl = activeTab()?.url;
+            if (curUrl) void api.createTab(`https://web.archive.org/web/*/${curUrl}`);
+          }}
+          title={dict().contextExtra.waybackCheck}
+        >
+          Wayback
+        </button>
+      </Show>
       <span class="kbd-chip">Ctrl+K</span>
-    </button>
+    </div>
   );
 
   const renderToolbarActions = (includeQuickNav = false) => (
@@ -662,6 +749,22 @@ export const ChromeApp: Component = () => {
       <Show when={activeTab() && !activeTab()!.url.startsWith('min://')}>
         <button
           class="icon-btn"
+          classList={{ active: Boolean(activeTab()?.isTranslated) }}
+          onClick={() => void api.toggleTranslatePage()}
+          title={activeTab()?.isTranslated ? dict().translate.translated : dict().translate.tooltip}
+        >
+          <Languages size={14} />
+        </button>
+        <button
+          class="icon-btn"
+          classList={{ active: Boolean(activeTab()?.isReadAloudActive) }}
+          onClick={() => void api.toggleReadAloud()}
+          title={dict().readAloud.tooltip}
+        >
+          <Volume2 size={14} />
+        </button>
+        <button
+          class="icon-btn"
           classList={{ active: Boolean(activeTab()?.isReaderMode) }}
           onClick={() => void api.toggleReaderMode()}
           title={dict().toolbar.readerMode}
@@ -675,6 +778,20 @@ export const ChromeApp: Component = () => {
           title={dict().toolbar.smartDark}
         >
           <SunMoon size={14} />
+        </button>
+        <button
+          class="icon-btn"
+          onClick={() => openOverlay('qr')}
+          title={dict().qrCode.title}
+        >
+          <QrCode size={14} />
+        </button>
+        <button
+          class="icon-btn"
+          onClick={() => void api.installCurrentAsPwa(true)}
+          title={dict().pwa.installCurrent}
+        >
+          <AppWindow size={14} />
         </button>
         <button
           class="icon-btn"
@@ -696,6 +813,28 @@ export const ChromeApp: Component = () => {
           />
         </button>
       </Show>
+
+      <button
+        class="icon-btn"
+        classList={{ active: overlay() === 'collections' }}
+        onClick={() => (overlay() === 'collections' ? closeOverlay() : openOverlay('collections'))}
+        title={dict().collections.title}
+      >
+        <Layers size={14} />
+      </button>
+
+      <button
+        class="icon-btn"
+        style={{ position: 'relative' }}
+        classList={{ active: overlay() === 'reading-list' }}
+        onClick={() => (overlay() === 'reading-list' ? closeOverlay() : openOverlay('reading-list'))}
+        title={dict().readingList.title}
+      >
+        <BookMarked size={14} />
+        <Show when={snapshot().readingListUnreadCount > 0}>
+          <span class="dl-badge tabular">{snapshot().readingListUnreadCount}</span>
+        </Show>
+      </button>
 
       <For each={enabledPopupExtensions()}>
         {(ext) => (
@@ -758,18 +897,29 @@ export const ChromeApp: Component = () => {
         </Show>
       </button>
 
+      <button
+        class="icon-btn"
+        style={{ position: 'relative' }}
+        classList={{ active: overlay() === 'downloads' }}
+        onClick={() => (overlay() === 'downloads' ? closeOverlay() : openOverlay('downloads'))}
+        title={`${dict().toolbar.downloads} (Ctrl+J)`}
+      >
+        <Download size={14} />
+        <Show when={snapshot().activeDownloadsCount > 0}>
+          <span class="dl-badge tabular">{snapshot().activeDownloadsCount}</span>
+        </Show>
+      </button>
+
+      <button
+        class="icon-btn"
+        classList={{ active: snapshot().aiSidebar.open }}
+        onClick={() => void api.toggleAiSidebar()}
+        title={dict().aiSidebar.tooltip}
+      >
+        <Sparkles size={14} color={snapshot().aiSidebar.open ? 'var(--accent)' : 'currentColor'} />
+      </button>
+
       <Show when={includeQuickNav}>
-        <button
-          class="icon-btn"
-          style={{ position: 'relative' }}
-          onClick={() => void api.createTab('min://downloads')}
-          title={`${dict().toolbar.downloads} (Ctrl+J)`}
-        >
-          <Download size={14} />
-          <Show when={snapshot().activeDownloadsCount > 0}>
-            <span class="dl-badge tabular">{snapshot().activeDownloadsCount}</span>
-          </Show>
-        </button>
         <button
           class="icon-btn"
           onClick={() => void api.createTab('min://settings')}
@@ -778,6 +928,16 @@ export const ChromeApp: Component = () => {
           <Settings size={14} />
         </button>
       </Show>
+
+      <button
+        class="profile-chip-btn"
+        onClick={() => (overlay() === 'profiles' ? closeOverlay() : openOverlay('profiles'))}
+        title={snapshot().isGuest ? dict().profiles.guestBadge : `${snapshot().profileName} — ${dict().profiles.title}`}
+      >
+        <span class="profile-chip-dot" style={{ background: snapshot().profileColor }}>
+          {snapshot().isGuest ? 'G' : snapshot().profileName.slice(0, 1).toUpperCase()}
+        </span>
+      </button>
 
       <button
         class="icon-btn"
@@ -823,7 +983,7 @@ export const ChromeApp: Component = () => {
   );
 
   const sidebarStyle = () =>
-    settings().sidebarCollapsed
+    isSidebarNarrow()
       ? undefined
       : { width: `${Math.max(196, Math.min(320, settings().sidebarWidth))}px` };
 
@@ -996,7 +1156,12 @@ export const ChromeApp: Component = () => {
                             setDraggingTabId(null);
                             setDragOverTabId(null);
                           }}
-                          onClick={() => void api.activateTab(tab.id)}
+                          onClick={() => {
+        clearTabHover();
+        void api.activateTab(tab.id);
+      }}
+      onMouseEnter={(e) => scheduleTabHover(tab, e.currentTarget)}
+      onMouseLeave={clearTabHover}
                           onMouseDown={(e) => {
                             if (e.button === 1) {
                               e.preventDefault();
@@ -1068,8 +1233,8 @@ export const ChromeApp: Component = () => {
 
                 <button
                   class="icon-btn h-alltabs-btn no-drag"
-                  onClick={() => openOverlay('command', '')}
-                  title={dict().toolbar.searchTabs}
+                  onClick={() => openOverlay('tab-search')}
+                  title={dict().tabSearch.title}
                 >
                   <ChevronDown size={13} />
                 </button>
@@ -1117,7 +1282,7 @@ export const ChromeApp: Component = () => {
           <Show when={settings().layoutMode === 'vertical'}>
             <aside
               class="sidebar"
-              classList={{ collapsed: settings().sidebarCollapsed }}
+              classList={{ collapsed: isSidebarNarrow() }}
               style={sidebarStyle()}
             >
               <div class="sidebar-header">
@@ -1196,7 +1361,12 @@ export const ChromeApp: Component = () => {
                       <button
                         class="pinned-tile"
                         classList={{ active: tab.id === snapshot().activeTabId }}
-                        onClick={() => void api.activateTab(tab.id)}
+                        onClick={() => {
+        clearTabHover();
+        void api.activateTab(tab.id);
+      }}
+      onMouseEnter={(e) => scheduleTabHover(tab, e.currentTarget)}
+      onMouseLeave={clearTabHover}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           void api.showContextMenu({ kind: 'tab', tabId: tab.id, x: e.clientX, y: e.clientY });
@@ -1611,6 +1781,55 @@ export const ChromeApp: Component = () => {
             </div>
           </Show>
 
+          {/* Web-Authenticated AI Assistant Sidebar Header (above live Gemini/ChatGPT/Claude view) */}
+          <Show when={snapshot().aiSidebar.open}>
+            <div class="ai-sidebar-shell">
+              <div class="ai-sidebar-header">
+                <div class="ai-provider-row">
+                  <div class="ai-provider-tabs">
+                    {(['gemini', 'chatgpt', 'claude'] as AiProviderId[]).map((prov) => (
+                      <button
+                        class="ai-prov-btn"
+                        classList={{ active: snapshot().aiSidebar.provider === prov }}
+                        onClick={() => void api.setAiProvider(prov)}
+                      >
+                        {prov === 'gemini' ? 'Gemini' : prov === 'chatgpt' ? 'ChatGPT' : 'Claude'}
+                      </button>
+                    ))}
+                  </div>
+                  <div style={{ display: 'flex', gap: '2px', 'align-items': 'center' }}>
+                    <button class="icon-btn" onClick={() => void api.reloadAiSidebar()} title={dict().toolbar.reload}>
+                      <Show when={snapshot().aiSidebar.isLoading} fallback={<RefreshCw size={12} />}>
+                        <Loader2 size={12} class="spin" />
+                      </Show>
+                    </button>
+                    <button class="icon-btn" onClick={() => void api.promoteAiSidebar()} title={dict().aiSidebar.openAsTab}>
+                      <ExternalLink size={12} />
+                    </button>
+                    <button class="icon-btn" onClick={() => void api.toggleAiSidebar(false)} title={dict().common.close}>
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+                <div class="ai-quick-actions">
+                  <button class="ai-chip-btn" onClick={() => void triggerAiAction('summarize')}>
+                    <Sparkles size={11} />
+                    <span>{dict().aiSidebar.summarize}</span>
+                  </button>
+                  <button class="ai-chip-btn" onClick={() => void triggerAiAction('explain-selection')}>
+                    <span>{dict().aiSidebar.explainSelection}</span>
+                  </button>
+                  <button class="ai-chip-btn" onClick={() => void triggerAiAction('ask-page')}>
+                    <span>{dict().aiSidebar.askPage}</span>
+                  </button>
+                </div>
+                <Show when={aiStatusMsg()}>
+                  <div class="ai-status-toast">{aiStatusMsg()}</div>
+                </Show>
+              </div>
+            </div>
+          </Show>
+
           {/* Right-edge Slim Web Panel Rail */}
           <aside class="right-rail">
             <For each={snapshot().webPanels}>
@@ -1640,12 +1859,39 @@ export const ChromeApp: Component = () => {
         </div>
       </Show>
 
-      {/* Overlays (Command Palette, Omnibox, Shield, Eco) */}
+      {/* Tab Hover Preview Card (Edge / Chrome style) */}
+      <Show when={!overlay() ? hoveredTab() : null}>
+        {(hover) => (
+          <div
+            class="tab-hover-card"
+            style={{ left: `${hover().x}px`, top: `${hover().y}px` }}
+          >
+            <Show when={hover().tab.thumbnailDataUrl}>
+              <img class="tab-hover-thumb" src={hover().tab.thumbnailDataUrl!} alt="" />
+            </Show>
+            <div class="tab-hover-body">
+              <div class="tab-hover-title">{hover().tab.title}</div>
+              <div class="tab-hover-meta">
+                <span>{extractHostname(hover().tab.url)}</span>
+                <Show when={hover().tab.memoryKB > 0}>
+                  <span class="tabular">{Math.round(hover().tab.memoryKB / 1024)} MB</span>
+                </Show>
+                <Show when={hover().tab.isHibernated}>
+                  <span>{dict().sidebar.sleeping}</span>
+                </Show>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
+
+      {/* Overlays (Command Palette, Omnibox, Shield, Eco, Site Info, Downloads, Tab Search, Task Mgr, QR, Collections, Reading List, Profiles) */}
       <Overlays
         kind={overlay()}
         snapshot={snapshot()}
         initialQuery={overlayInitialQuery()}
         onClose={closeOverlay}
+        onSwitchOverlay={(next) => openOverlay(next)}
       />
 
       {/* Inline Rename Dialog */}

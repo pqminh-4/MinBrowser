@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from 'electron';
@@ -8,6 +9,7 @@ import {
   type ShieldStats,
 } from '@minbrowser/shared';
 import type { MinDatabase } from '../storage/Database';
+import { buildAntiFingerprintScript } from './AntiFingerprint';
 import {
   BUILTIN_BASELINE_RULES,
   COOKIE_BANNER_CSS,
@@ -15,6 +17,7 @@ import {
   YOUTUBE_SHIELD_SCRIPT,
 } from './FilterLists';
 import { compileFilterRulesOffThread } from './ShieldCompilerWorker';
+import { debounceAndStripAmpUrl } from './UrlDebouncer';
 
 interface NativeNetworkOutcome {
   matched: boolean;
@@ -169,6 +172,7 @@ export class ShieldManager {
   private isUpdating = false;
   private saveCounterTimer: NodeJS.Timeout | null = null;
   private refreshTimer: NodeJS.Timeout | null = null;
+  private readonly sessionSalt = randomBytes(16).toString('hex');
 
   constructor(
     dataDir: string,
@@ -285,8 +289,20 @@ export class ShieldManager {
       const fetchedNames: string[] = ['Baseline'];
       const collectedRules: string[] = [...BUILTIN_BASELINE_RULES];
 
+      // Include user's enabled custom manual rules
+      for (const r of this.db.listCustomNetworkRules()) {
+        if (r.enabled && r.rule.trim()) collectedRules.push(r.rule.trim());
+      }
+
+      // Include user's enabled custom remote filter lists
+      const customLists = this.db.listCustomFilterLists().filter((l) => l.enabled && /^https?:\/\//i.test(l.url));
+      const allSources = [
+        ...targetLists.map((src) => ({ id: src.id, name: src.name, url: src.url, isCustom: false })),
+        ...customLists.map((c) => ({ id: c.id, name: c.name, url: c.url, isCustom: true })),
+      ];
+
       const results = await Promise.allSettled(
-        targetLists.map(async (src) => {
+        allSources.map(async (src) => {
           const controller = new AbortController();
           const timer = setTimeout(() => controller.abort(), 15000);
           try {
@@ -310,6 +326,9 @@ export class ShieldManager {
             .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
           collectedRules.push(...lines);
           fetchedNames.push(r.value.src.name);
+          if (r.value.src.isCustom) {
+            this.db.updateCustomFilterListStats(r.value.src.id, lines.length, Date.now());
+          }
         }
       }
 
@@ -480,10 +499,18 @@ export class ShieldManager {
         return;
       }
 
-      // 1. MainFrame URL tracker stripping & optional HTTPS upgrade
+      // 1. MainFrame URL debouncing/AMP stripping, tracker param stripping & optional HTTPS upgrade
       if (details.resourceType === 'mainFrame') {
         let nextUrl = details.url;
         let redirected = false;
+
+        if (settings.shieldDebounceUrls) {
+          const debounced = debounceAndStripAmpUrl(nextUrl);
+          if (debounced && debounced !== nextUrl) {
+            nextUrl = debounced;
+            redirected = true;
+          }
+        }
 
         if (settings.shieldStripUrlParams) {
           const stripped = this.stripUrl(nextUrl);
@@ -510,6 +537,13 @@ export class ShieldManager {
         return;
       }
 
+      // Per-site JavaScript blocker
+      if (details.resourceType === 'script' && this.db.getSiteBlockScripts(pageDomain)) {
+        this.recordBlocked(wcInfo?.tabId ?? null, details.url, 'script');
+        callback({ cancel: true });
+        return;
+      }
+
       // 2. Subresource Ad & Tracker matching in native Rust (<0.2ms)
       const mappedType = RESOURCE_TYPE_MAP[details.resourceType] ?? 'other';
       const sourceUrl = details.referrer || (wcInfo ? `https://${wcInfo.domain}/` : details.url);
@@ -528,6 +562,88 @@ export class ShieldManager {
 
       callback({ cancel: false });
     });
+
+    // Global Privacy Control (Sec-GPC: 1) & Third-Party Cookie blocking on request headers
+    ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      const settings = this.getSettings();
+      const headers = { ...details.requestHeaders };
+      if (settings.shieldEnabled && settings.shieldGpcEnabled) {
+        headers['Sec-GPC'] = '1';
+      }
+      if (settings.shieldEnabled && settings.shieldBlockThirdPartyCookies && details.resourceType !== 'mainFrame') {
+        const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
+        const pageDomain = wcInfo?.domain || extractHostname(details.referrer || '');
+        const reqDomain = extractHostname(details.url);
+        if (pageDomain && reqDomain && !isSameSiteApprox(pageDomain, reqDomain)) {
+          delete headers['Cookie'];
+          delete headers['cookie'];
+        }
+      }
+      callback({ requestHeaders: headers });
+    });
+
+    // Per-site JS CSP enforcement & Third-Party Set-Cookie stripping on response headers
+    ses.webRequest.onHeadersReceived({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      const settings = this.getSettings();
+      if (!settings.shieldEnabled) {
+        callback({ cancel: false });
+        return;
+      }
+      const headers = details.responseHeaders ? { ...details.responseHeaders } : {};
+      let modified = false;
+
+      if (details.resourceType === 'mainFrame') {
+        const domain = extractHostname(details.url);
+        if (domain && this.db.getSiteBlockScripts(domain)) {
+          headers['Content-Security-Policy'] = [...(headers['Content-Security-Policy'] ?? []), "script-src 'none'"];
+          modified = true;
+        }
+      } else if (settings.shieldBlockThirdPartyCookies) {
+        const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
+        const pageDomain = wcInfo?.domain || extractHostname(details.referrer || '');
+        const reqDomain = extractHostname(details.url);
+        if (pageDomain && reqDomain && !isSameSiteApprox(pageDomain, reqDomain)) {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'set-cookie') {
+              delete headers[key];
+              modified = true;
+            }
+          }
+        }
+      }
+
+      callback(modified ? { responseHeaders: headers } : { cancel: false });
+    });
+  }
+
+  /**
+   * Synchronous `document_start` main-world init script (Anti-Fingerprinting Farbling + GPC).
+   * Executed via `webFrame.executeJavaScript()` inside preload before any page script runs.
+   */
+  public getPageInitScript(url: string): string {
+    const settings = this.getSettings();
+    const domain = extractHostname(url);
+    if (!this.isEnabledForDomain(domain)) return '';
+    let origin = '';
+    try {
+      const u = new URL(url);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+      origin = u.origin;
+    } catch {
+      return '';
+    }
+    return buildAntiFingerprintScript({
+      level: settings.shieldFingerprintLevel ?? 'standard',
+      gpcEnabled: settings.shieldGpcEnabled ?? true,
+      sessionSalt: this.sessionSalt,
+      origin,
+    });
+  }
+
+  public isForgetfulForDomain(domain: string): boolean {
+    if (!domain || domain.startsWith('min://')) return false;
+    const settings = this.getSettings();
+    return Boolean(settings.shieldForgetfulGlobal || this.db.getSiteForgetful(domain));
   }
 
   public evaluateSubresource(
@@ -661,4 +777,19 @@ export class ShieldManager {
     }
     this.db.saveTotalBlockedCount(this.totalBlocked);
   }
+}
+
+function registrableDomainApprox(host: string): string {
+  const parts = host.toLowerCase().split('.').filter(Boolean);
+  if (parts.length <= 2) return parts.join('.');
+  const lastTwo = parts.slice(-2).join('.');
+  if (['co.uk', 'com.vn', 'net.vn', 'org.vn', 'edu.vn', 'gov.vn', 'co.jp', 'com.au'].includes(lastTwo)) {
+    return parts.slice(-3).join('.');
+  }
+  return lastTwo;
+}
+
+function isSameSiteApprox(pageHost: string, reqHost: string): boolean {
+  if (!pageHost || !reqHost) return true;
+  return registrableDomainApprox(pageHost) === registrableDomainApprox(reqHost);
 }

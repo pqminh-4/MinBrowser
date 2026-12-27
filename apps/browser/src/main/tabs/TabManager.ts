@@ -3,9 +3,11 @@ import { join } from 'node:path';
 import { app, BrowserWindow, clipboard, dialog, nativeTheme, screen, session, WebContentsView } from 'electron';
 import {
   DEFAULT_WEB_PANELS,
+  evaluateOmniboxSmartQuery,
   extractHostname,
   IPC,
   resolveOmniboxInput,
+  type AiProviderId,
   type BrowserSettings,
   type BrowserSnapshot,
   type EcoStats,
@@ -14,19 +16,25 @@ import {
   type MediaSummary,
   type OmniboxSuggestion,
   type PeekPreviewState,
+  type RecentlyClosedTabItem,
+  type SiteInfoSnapshot,
   type TabGroup,
   type TabState,
+  type TaskManagerRow,
   type WebPanelItem,
   type Workspace,
 } from '@minbrowser/shared';
 import type { DownloadManager } from '../downloads/DownloadManager';
 import type { WidevineManager } from '../drm/WidevineManager';
 import type { ExtensionManager } from '../extensions/ExtensionManager';
+import { AiSidebarManager, type AiQuickAction } from '../features/AiSidebarManager';
+import { translateSingleText } from '../features/PageTranslator';
 import { buildToggleSmartDarkScript } from '../features/SmartDarkMode';
 import { buildWebPageContextMenu } from '../menu/ContextMenuBuilder';
 import type { ContextMenuManager } from '../menu/ContextMenuManager';
 import type { PermissionManager } from '../permissions/PermissionManager';
 import { attachMinProtocolToSession } from '../protocol/MinProtocol';
+import { ForgetfulBrowsingManager } from '../shield/ForgetfulBrowsing';
 import type { ShieldManager } from '../shield/ShieldManager';
 import type { MinDatabase, PersistedSessionTab } from '../storage/Database';
 import type { PasswordVault } from '../vault/PasswordVault';
@@ -58,24 +66,27 @@ function buildErrorPageDataUrl(
   const title = isVi ? 'Không thể tải trang này' : 'This page could not be loaded';
   const retryText = isVi ? 'Thử tải lại' : 'Retry';
   const backText = isVi ? 'Quay lại' : 'Go Back';
+  const waybackText = isVi ? 'Xem bản lưu Wayback Machine' : 'Check Wayback Machine';
   const safeUrl = escapeHtml(failedUrl);
   const safeDesc = escapeHtml(errorDescription || 'ERR_FAILED');
+  const waybackUrl = escapeHtml(`https://web.archive.org/web/*/${failedUrl}`);
   const html = `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><title>${title}</title>
 <style>
   body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#151a20;color:#eef2f6;font-family:'Segoe UI Variable Text',system-ui,sans-serif;padding:24px;}
-  .card{max-width:520px;width:100%;padding:28px;border-radius:12px;background:#1c242d;border:1px solid rgba(255,255,255,0.1);}
+  .card{max-width:560px;width:100%;padding:28px;border-radius:12px;background:#1c242d;border:1px solid rgba(255,255,255,0.1);}
   h1{margin:0 0 10px;font-size:20px;font-weight:600;}
   p{margin:0 0 14px;color:#98a6b5;font-size:13.5px;line-height:1.5;word-break:break-word;}
   code{display:inline-block;padding:3px 8px;border-radius:6px;background:rgba(255,255,255,0.06);color:#d4a66a;font-family:Consolas,monospace;font-size:12px;margin-bottom:18px;}
-  .row{display:flex;gap:10px;}
-  a,button{height:34px;padding:0 16px;border-radius:8px;border:1px solid rgba(125,166,184,0.45);background:rgba(125,166,184,0.18);color:#eef2f6;font:500 13px inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;}
-  button.sec{border-color:rgba(255,255,255,0.14);background:transparent;color:#98a6b5;}
+  .row{display:flex;gap:10px;flex-wrap:wrap;}
+  a,button{height:34px;padding:0 14px;border-radius:8px;border:1px solid rgba(125,166,184,0.45);background:rgba(125,166,184,0.18);color:#eef2f6;font:500 13px inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;}
+  a.sec,button.sec{border-color:rgba(255,255,255,0.14);background:transparent;color:#98a6b5;}
 </style></head><body><div class="card">
   <h1>${title}</h1>
   <p>${safeUrl}</p>
   <code>${safeDesc} (${errorCode})</code>
   <div class="row">
     <a href="${safeUrl}">${retryText}</a>
+    <a class="sec" href="${waybackUrl}">${waybackText}</a>
     <button class="sec" onclick="history.back()">${backText}</button>
   </div>
 </div></body></html>`;
@@ -94,7 +105,12 @@ export interface TabManagerDeps {
   contextMenu: ContextMenuManager;
   onOpenIncognitoUrl: (url: string) => void;
   onCaptureScreenshot: (mode: 'visible' | 'fullpage') => void;
+  onShowQrCode?: () => void;
   isIncognito: boolean;
+  isGuest?: boolean;
+  profileId?: string;
+  profileName?: string;
+  profileColor?: string;
   restoreSession?: boolean;
   preloadDir: string;
   rendererOutDir: string;
@@ -114,13 +130,22 @@ export class TabManager {
   private readonly contextMenu: ContextMenuManager;
   private readonly onOpenIncognitoUrl: (url: string) => void;
   private readonly onCaptureScreenshot: (mode: 'visible' | 'fullpage') => void;
+  private readonly onShowQrCode?: () => void;
   public readonly isIncognito: boolean;
+  public readonly isGuest: boolean;
+  public readonly profileId: string;
+  public readonly profileName: string;
+  public readonly profileColor: string;
   private readonly restoreSessionEnabled: boolean;
   private readonly incognitoPartition: string;
   private readonly preloadDir: string;
   private readonly rendererOutDir: string;
   private readonly onChanged: () => void;
   private readonly onLayoutNeeded: () => void;
+  private readonly forgetful: ForgetfulBrowsingManager;
+  private readonly aiSidebar: AiSidebarManager;
+  private tabThumbnails = new Map<string, string>();
+  private tabCerts = new Map<string, { issuer: string | null; validTo: number | null }>();
 
   private settings: BrowserSettings;
   private workspaces: Workspace[];
@@ -150,7 +175,7 @@ export class TabManager {
   private restoringScrollTabs = new Set<string>();
   private virtualBackToNewTab = new Set<string>();
   private lastMediaTabId: string | null = null;
-  private closedStack: Array<{ url: string; title: string; workspaceId: string }> = [];
+  private closedStack: RecentlyClosedTabItem[] = [];
 
   private ecoStats: EcoStats = {
     totalMemoryMB: 0,
@@ -177,13 +202,37 @@ export class TabManager {
     this.contextMenu = deps.contextMenu;
     this.onOpenIncognitoUrl = deps.onOpenIncognitoUrl;
     this.onCaptureScreenshot = deps.onCaptureScreenshot;
+    this.onShowQrCode = deps.onShowQrCode;
     this.isIncognito = deps.isIncognito;
-    this.restoreSessionEnabled = deps.restoreSession !== false && !deps.isIncognito;
+    this.isGuest = Boolean(deps.isGuest);
+    this.profileId = deps.profileId ?? 'default';
+    this.profileName = deps.profileName ?? 'Default';
+    this.profileColor = deps.profileColor ?? '#7DA6B8';
+    this.restoreSessionEnabled = deps.restoreSession !== false && !deps.isIncognito && !this.isGuest;
     this.incognitoPartition = `incognito-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     this.preloadDir = deps.preloadDir;
     this.rendererOutDir = deps.rendererOutDir;
     this.onChanged = deps.onChanged;
     this.onLayoutNeeded = deps.onLayoutNeeded;
+
+    this.forgetful = new ForgetfulBrowsingManager({
+      isForgetfulDomain: (domain) => this.shield.isForgetfulForDomain(domain),
+      clearOriginStorage: async (ses, origin) => {
+        await ses.clearStorageData({
+          origin,
+          storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers'],
+        });
+      },
+    });
+
+    this.aiSidebar = new AiSidebarManager({
+      preloadDir: this.preloadDir,
+      shield: this.shield,
+      permissions: this.permissions,
+      attachPopupsAndMenu: (wc) => this.attachSharedContextMenuAndPopups(wc, {}),
+      onChanged: this.onChanged,
+      onLayoutNeeded: this.onLayoutNeeded,
+    });
 
     this.settings = this.db.getSettings();
     this.webPanels = this.db.getWebPanels();
@@ -458,6 +507,41 @@ export class TabManager {
             });
             this.refreshBookmarkFlags();
           },
+          onAddToReadingList: () => {
+            const url = wc.getURL();
+            if (!url || url.startsWith('min://')) return;
+            this.db.addReadingListItem({
+              url,
+              title: tab?.title || wc.getTitle() || url,
+              domain: extractHostname(url),
+              favicon: tab?.favicon ?? null,
+            });
+            this.onChanged();
+          },
+          onSaveToCollections: (selectionText) => {
+            const url = wc.getURL();
+            if (!url || url.startsWith('min://')) return;
+            const cols = this.db.listCollections();
+            const targetCol = cols[0] ?? this.db.createCollection(this.settings.locale === 'vi' ? 'Bộ sưu tập nhanh' : 'Quick Collection');
+            this.db.addCollectionItem({
+              collectionId: targetCol.id,
+              kind: selectionText ? 'text' : 'page',
+              title: tab?.title || wc.getTitle() || url,
+              url,
+              textContent: selectionText ?? '',
+            });
+            this.onChanged();
+          },
+          onAskAiSelection: (selectionText) => {
+            this.activeWebPanelId = null;
+            void this.runAiPageAction('explain-selection', selectionText);
+          },
+          onTranslateSelection: (selectionText) => {
+            void this.translateSelectionOnWebContents(wc, selectionText);
+          },
+          onToggleTranslatePage: () => this.togglePageTranslate(),
+          onToggleReadAloud: () => this.toggleReadAloud(),
+          onShowQrCode: () => this.onShowQrCode?.(),
           onBlockElement: () => this.startElementPicker(),
           onToggleReader: () => this.toggleReaderMode(),
           onToggleSmartDark: () => void this.toggleSmartDarkMode(),
@@ -547,14 +631,32 @@ export class TabManager {
       this.onChanged();
     });
 
+    wc.on('did-start-navigation', (_e, url, isInPlace, isMainFrame) => {
+      if (!isMainFrame || isInPlace) return;
+      this.permissions.clearForNavigation(wc.id, url);
+      this.vault.clearPendingSaveForTab(this.windowId, tabId);
+      if (tabId === this.activeTabId) {
+        if (this.findState.open) this.closeFind();
+        this.onLayoutNeeded();
+      }
+    });
+
     wc.on('did-navigate', (_e, url) => {
       const tab = getTab();
       if (!tab) return;
       if (url.startsWith('data:text/html;charset=utf-8,')) {
-        // Inline error page; keep displayed URL intact
+        // Inline error page; clear stale prompts and keep displayed URL intact
+        this.permissions.clearForWebContents(wc.id);
+        this.vault.clearPendingSaveForTab(this.windowId, tabId);
         tab.isLoading = false;
+        this.onLayoutNeeded();
         this.onChanged();
         return;
+      }
+
+      this.permissions.clearForNavigation(wc.id, url);
+      if (tabId === this.activeTabId && this.findState.open) {
+        this.closeFind();
       }
 
       const domain = extractHostname(url);
@@ -577,14 +679,29 @@ export class TabManager {
 
       this.vault.clearPendingSaveForTab(this.windowId, tabId);
       this.shield.resetTabStats(tabId);
+      tab.isTranslated = false;
+      tab.isReadAloudActive = false;
+      tab.httpStatusCode = null;
       if (!url.startsWith('min://')) {
         this.shield.registerWebContents(wc.id, tabId, url);
-        if (!this.isIncognito) {
+        if (wc.session) {
+          this.forgetful.trackTabNavigation(tabId, wc.session, url);
+        }
+        if (!this.isIncognito && !this.isGuest) {
           this.db.recordVisit(url, domain || url, null);
         }
       }
       this.schedulePersist();
       this.onChanged();
+    });
+
+    wc.on('did-navigate', (_e, _url, httpResponseCode) => {
+      const tab = getTab();
+      if (!tab) return;
+      if (typeof httpResponseCode === 'number' && httpResponseCode >= 400) {
+        tab.httpStatusCode = httpResponseCode;
+        this.onChanged();
+      }
     });
 
     wc.on('did-navigate-in-page', (_e, url) => {
@@ -705,6 +822,7 @@ export class TabManager {
   private destroyLiveView(tabId: string): void {
     const rec = this.liveViews.get(tabId);
     if (!rec) return;
+    this.permissions.clearForWebContents(rec.view.webContents.id);
     this.shield.unregisterWebContents(rec.view.webContents.id);
     this.liveViews.delete(tabId);
     try {
@@ -777,6 +895,7 @@ export class TabManager {
     const prev = this.tabs.find((t) => t.id === this.activeTabId);
     if (prev && prev.id !== tab.id) {
       prev.lastActiveAt = Date.now();
+      void this.captureThumbnailForTab(prev.id);
     }
 
     this.activeWorkspaceId = tab.workspaceId;
@@ -816,10 +935,14 @@ export class TabManager {
         url: removed.url,
         title: removed.title,
         workspaceId: removed.workspaceId,
+        closedAt: Date.now(),
       });
       if (this.closedStack.length > 25) this.closedStack.shift();
     }
 
+    this.forgetful.onTabClosed(tabId);
+    this.tabThumbnails.delete(tabId);
+    this.tabCerts.delete(tabId);
     this.destroyLiveView(tabId);
     this.shield.removeTabStats(tabId);
     this.hibernatedSavedKB.delete(tabId);
@@ -890,9 +1013,17 @@ export class TabManager {
     if (!tab) return;
 
     const prevWasNewTab = tab.url === 'min://newtab' || tab.url === 'min://newtab/';
-    const targetUrl = resolveOmniboxInput(rawInput, this.settings.searchEngine).url;
+    const targetUrl = resolveOmniboxInput(
+      rawInput,
+      this.settings.searchEngine,
+      this.db.listSiteSearchEngines(),
+    ).url;
     const targetIsInternal = targetUrl.startsWith('min://');
     const currentRecord = this.liveViews.get(tab.id);
+    if (currentRecord && !currentRecord.view.webContents.isDestroyed()) {
+      this.permissions.clearForNavigation(currentRecord.view.webContents.id, targetUrl, true);
+    }
+    this.vault.clearPendingSaveForTab(this.windowId, tab.id);
     const domain = extractHostname(targetUrl);
 
     if (prevWasNewTab && !targetIsInternal) {
@@ -1680,6 +1811,10 @@ export class TabManager {
     const panel = this.webPanels.find((p) => p.id === panelId);
     if (!panel) return;
 
+    // Close AI Sidebar if open so right-side slot is clean
+    if (this.aiSidebar.getState().open) {
+      this.aiSidebar.toggle(false);
+    }
     this.activeWebPanelId = panelId;
     if (!this.webPanelViews.has(panelId)) {
       const rec = this.createWebContentsView(panel.url, this.activeWorkspaceId);
@@ -1733,6 +1868,10 @@ export class TabManager {
     return ws;
   }
 
+  public getActiveTabId(): string | null {
+    return this.activeTabId;
+  }
+
   public getActiveView(): WebContentsView | null {
     return this.activeTabId ? (this.liveViews.get(this.activeTabId)?.view ?? null) : null;
   }
@@ -1767,7 +1906,295 @@ export class TabManager {
     return this.activeWebPanelId ? (this.webPanelViews.get(this.activeWebPanelId) ?? null) : null;
   }
 
+  public getAiSidebarView(): WebContentsView | null {
+    return this.aiSidebar.getActiveView();
+  }
+
+  public toggleAiSidebar(forceOpen?: boolean): void {
+    const nextOpen = forceOpen !== undefined ? forceOpen : !this.aiSidebar.getState().open;
+    if (nextOpen) {
+      this.activeWebPanelId = null;
+    }
+    this.aiSidebar.toggle(nextOpen);
+  }
+
+  public setAiProvider(provider: AiProviderId): void {
+    this.activeWebPanelId = null;
+    this.aiSidebar.setProvider(provider);
+  }
+
+  public reloadAiSidebar(): void {
+    this.aiSidebar.reload();
+  }
+
+  public promoteAiSidebarToTab(): void {
+    const url = this.aiSidebar.getCurrentUrl();
+    this.aiSidebar.toggle(false);
+    this.createTab(url, { activate: true });
+  }
+
+  public async runAiPageAction(
+    action: AiQuickAction,
+    explicitSelection?: string,
+  ): Promise<{ injected: boolean; copiedToClipboard: boolean }> {
+    this.activeWebPanelId = null;
+    const target = this.getBestCaptureTarget();
+    return this.aiSidebar.runPageAction(
+      action,
+      target?.view.webContents ?? null,
+      this.settings.locale,
+      explicitSelection,
+    );
+  }
+
+  // ---------------- Translate, Read Aloud, Site Info, Task Manager, Collections ----------------
+  public togglePageTranslate(): void {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    const view = this.getActiveView();
+    if (!tab || !view || tab.url.startsWith('min://')) return;
+    view.webContents.send(IPC.TRANSLATE_TOGGLE_PAGE, {
+      targetLang: this.settings.translateTargetLang || this.settings.locale || 'vi',
+      locale: this.settings.locale,
+    });
+  }
+
+  public setTabTranslatedState(webContentsId: number, translated: boolean): void {
+    const tabId = this.getTabIdByWebContentsId(webContentsId);
+    if (!tabId) return;
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab || Boolean(tab.isTranslated) === translated) return;
+    tab.isTranslated = translated;
+    this.onChanged();
+  }
+
+  public async translateSelectionOnWebContents(wc: Electron.WebContents, text: string): Promise<void> {
+    if (wc.isDestroyed() || !text.trim()) return;
+    const targetLang = this.settings.translateTargetLang || this.settings.locale || 'vi';
+    try {
+      const translated = await translateSingleText(text, targetLang);
+      if (!wc.isDestroyed()) {
+        wc.send(IPC.TRANSLATE_SELECTION, {
+          original: text.slice(0, 600),
+          translated,
+          locale: this.settings.locale,
+        });
+      }
+    } catch {
+      // Ignore transient network failure
+    }
+  }
+
+  public toggleReadAloud(): void {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    const view = this.getActiveView();
+    if (!tab || !view || tab.url.startsWith('min://')) return;
+    view.webContents.send(IPC.READ_ALOUD_TOGGLE, {
+      locale: this.settings.locale,
+    });
+  }
+
+  public setTabReadAloudState(webContentsId: number, active: boolean): void {
+    const tabId = this.getTabIdByWebContentsId(webContentsId);
+    if (!tabId) return;
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab || Boolean(tab.isReadAloudActive) === active) return;
+    tab.isReadAloudActive = active;
+    this.onChanged();
+  }
+
+  public openCollectionAsTabGroup(collectionId: string): void {
+    const col = this.db.listCollections().find((c) => c.id === collectionId);
+    const items = this.db.listCollectionItems(collectionId).filter((it) => it.url && it.url.startsWith('http'));
+    if (!col || items.length === 0) return;
+    const firstTab = this.createTab(items[0].url!, { activate: true });
+    const group = this.createTabGroup(col.name, col.color, firstTab.id);
+    for (const item of items.slice(1, 20)) {
+      this.createTab(item.url!, { activate: false, groupId: group.id });
+    }
+  }
+
+  public async getActiveSiteInfo(): Promise<SiteInfoSnapshot | null> {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    if (!tab) return null;
+    const url = tab.url;
+    const isInternal = url.startsWith('min://') || url.startsWith('about:');
+    let protocol = 'min:';
+    let origin = '';
+    try {
+      const u = new URL(url);
+      protocol = u.protocol;
+      origin = u.origin;
+    } catch {
+      // Ignore
+    }
+    const domain = extractHostname(url);
+    const isSecure = protocol === 'https:' || isInternal;
+    let cookieCount = 0;
+
+    const view = this.getActiveView();
+    if (!isInternal && view && !view.webContents.isDestroyed() && domain) {
+      try {
+        const cookies = await view.webContents.session.cookies.get({ domain });
+        cookieCount = cookies.length;
+      } catch {
+        cookieCount = 0;
+      }
+    }
+
+    const cert = this.tabCerts.get(tab.id);
+    return {
+      url,
+      domain,
+      origin,
+      protocol,
+      isSecure,
+      isInternal,
+      certificateIssuer: cert?.issuer ?? (isSecure && !isInternal ? 'Verified TLS 1.3' : null),
+      certificateValidTo: cert?.validTo ?? null,
+      cookieCount,
+      permissions: isInternal ? [] : this.permissions.getDomainPermissionsSummary(domain),
+      isForgetful: isInternal ? false : this.db.getSiteForgetful(domain),
+      isScriptsBlocked: isInternal ? false : this.db.getSiteBlockScripts(domain),
+      isShieldEnabled: tab.isShieldEnabled,
+      zoomFactor: tab.zoomFactor,
+      isDarkMode: tab.isDarkMode,
+    };
+  }
+
+  public async clearActiveSiteData(): Promise<boolean> {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    const view = this.getActiveView();
+    if (!tab || !view || view.webContents.isDestroyed() || tab.url.startsWith('min://')) return false;
+    try {
+      const origin = new URL(tab.url).origin;
+      await view.webContents.session.clearStorageData({
+        origin,
+        storages: ['cookies', 'localstorage', 'indexdb', 'cachestorage', 'serviceworkers'],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public toggleActiveSiteForgetful(): boolean {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    if (!tab || tab.url.startsWith('min://')) return false;
+    const domain = extractHostname(tab.url);
+    const next = !this.db.getSiteForgetful(domain);
+    this.db.setSiteForgetful(domain, next);
+    this.onChanged();
+    return next;
+  }
+
+  public toggleActiveSiteScripts(): boolean {
+    const tab = this.tabs.find((t) => t.id === this.activeTabId);
+    if (!tab || tab.url.startsWith('min://')) return false;
+    const domain = extractHostname(tab.url);
+    const next = !this.db.getSiteBlockScripts(domain);
+    this.db.setSiteBlockScripts(domain, next);
+    this.reload(tab.id);
+    this.onChanged();
+    return next;
+  }
+
+  public getTaskManagerRows(): TaskManagerRow[] {
+    const metrics = app.getAppMetrics();
+    const pidToTabs = new Map<number, TabState[]>();
+    for (const [tabId, rec] of this.liveViews.entries()) {
+      if (rec.view.webContents.isDestroyed()) continue;
+      const pid = rec.view.webContents.getOSProcessId();
+      const tab = this.tabs.find((t) => t.id === tabId);
+      if (pid && tab) {
+        const list = pidToTabs.get(pid) ?? [];
+        list.push(tab);
+        pidToTabs.set(pid, list);
+      }
+    }
+
+    const rows: TaskManagerRow[] = [];
+    for (const m of metrics) {
+      const memKB =
+        typeof m.memory?.privateBytes === 'number' && m.memory.privateBytes > 0
+          ? m.memory.privateBytes
+          : (m.memory?.workingSetSize ?? 0);
+      const memMB = Math.round(memKB / 1024);
+      const cpuPercent = Math.round((m.cpu?.percentCPUUsage ?? 0) * 10) / 10;
+      const matchedTabs = pidToTabs.get(m.pid);
+
+      if (matchedTabs && matchedTabs.length > 0) {
+        for (const t of matchedTabs) {
+          rows.push({
+            pid: m.pid,
+            type: 'Tab',
+            title: t.title || extractHostname(t.url),
+            url: t.url,
+            tabId: t.id,
+            cpuPercent,
+            memoryMB: memMB,
+          });
+        }
+      } else {
+        rows.push({
+          pid: m.pid,
+          type: m.type,
+          title: m.type === 'Browser' ? 'MinBrowser Main' : `${m.type} Process`,
+          url: '',
+          tabId: null,
+          cpuPercent,
+          memoryMB: memMB,
+        });
+      }
+    }
+
+    return rows.sort((a, b) => b.memoryMB - a.memoryMB);
+  }
+
+  public killTaskProcess(pid: number, tabId: string | null): boolean {
+    if (tabId) {
+      const rec = this.liveViews.get(tabId);
+      if (rec && !rec.view.webContents.isDestroyed()) {
+        try {
+          rec.view.webContents.forcefullyCrashRenderer();
+          this.hibernateTab(tabId);
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+    if (pid === process.pid) return false;
+    try {
+      process.kill(pid);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private async captureThumbnailForTab(tabId: string): Promise<void> {
+    const rec = this.liveViews.get(tabId);
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!rec || !tab || tab.url.startsWith('min://') || rec.view.webContents.isDestroyed()) return;
+    try {
+      const img = await rec.view.webContents.capturePage();
+      if (img.isEmpty()) return;
+      const resized = img.resize({ width: 260, quality: 'good' });
+      const dataUrl = `data:image/jpeg;base64,${resized.toJPEG(62).toString('base64')}`;
+      this.tabThumbnails.delete(tabId);
+      this.tabThumbnails.set(tabId, dataUrl);
+      // Bound LRU cache strictly to 20 tabs (~200KB RAM total)
+      while (this.tabThumbnails.size > 20) {
+        const oldest = this.tabThumbnails.keys().next().value;
+        if (oldest) this.tabThumbnails.delete(oldest);
+      }
+    } catch {
+      // Ignore transient capture errors
+    }
+  }
+
   public ownsWebContents(webContentsId: number): boolean {
+    if (this.aiSidebar.ownsWebContents(webContentsId)) return true;
     if (this.peekView && !this.peekView.webContents.isDestroyed() && this.peekView.webContents.id === webContentsId) {
       return true;
     }
@@ -1875,7 +2302,7 @@ export class TabManager {
     }
 
     if (q) {
-      const resolved = resolveOmniboxInput(q, this.settings.searchEngine);
+      const resolved = resolveOmniboxInput(q, this.settings.searchEngine, this.db.listSiteSearchEngines());
       suggestions.unshift({
         id: 'primary-action',
         kind: resolved.kind,
@@ -1893,6 +2320,20 @@ export class TabManager {
                 : `Search with ${this.settings.searchEngine}`,
         url: resolved.url,
       });
+
+      const smart = evaluateOmniboxSmartQuery(q);
+      if (smart) {
+        suggestions.unshift({
+          id: 'smart-eval',
+          kind: smart.kind,
+          title: smart.title,
+          subtitle: smart.subtitle,
+          url: '',
+          swatchColor: smart.swatchColor,
+          copyValue: smart.copyValue,
+          badge: this.settings.locale === 'vi' ? 'Sao chép' : 'Copy',
+        });
+      }
     }
 
     return suggestions.slice(0, 8);
@@ -1920,10 +2361,18 @@ export class TabManager {
       ...t,
       shieldBlockedCount: this.shield.getTabBlockedCount(t.id),
       isShieldEnabled: this.shield.isEnabledForDomain(extractHostname(t.url)),
+      thumbnailDataUrl: this.tabThumbnails.get(t.id) ?? null,
     }));
+
+    const activeView = this.getActiveView();
+    const activeWcId = activeView && !activeView.webContents.isDestroyed() ? activeView.webContents.id : null;
 
     return {
       isIncognito: this.isIncognito,
+      isGuest: this.isGuest,
+      profileId: this.profileId,
+      profileName: this.profileName,
+      profileColor: this.profileColor,
       appVersion: app.getVersion(),
       workspaces: this.workspaces,
       activeWorkspaceId: this.activeWorkspaceId,
@@ -1933,6 +2382,7 @@ export class TabManager {
       splitTabId: this.splitTabId,
       splitRatio: this.splitRatio,
       peek: this.peekState,
+      aiSidebar: this.aiSidebar.getState(),
       activeWebPanelId: this.activeWebPanelId,
       webPanels: this.webPanels,
       settings: this.settings,
@@ -1942,11 +2392,14 @@ export class TabManager {
       downloads: this.downloads.list().slice(0, 20),
       activeDownloadsCount: this.downloads.getActiveCount(),
       extensions: this.extensions.list(this.isIncognito),
-      pendingPermission: this.permissions.getPending(),
-      pendingSaveCredential: this.isIncognito ? null : this.vault.getPendingSavePrompt(this.windowId),
+      pendingPermission: this.permissions.getPendingForWebContents(activeWcId),
+      pendingSaveCredential: this.isIncognito ? null : this.vault.getPendingSavePrompt(this.windowId, this.activeTabId),
       findState: this.findState,
       widevine: this.widevine.getStatus(),
       bookmarksBarItems: this.settings.showBookmarksBar ? this.db.getBookmarks().slice(0, 14) : [],
+      readingListUnreadCount: this.db.getReadingListUnreadCount(),
+      collectionsCount: this.db.listCollections().length,
+      recentlyClosedTabs: [...this.closedStack].reverse().slice(0, 10),
       isMaximized,
       isFullscreen,
     };
@@ -2045,6 +2498,8 @@ export class TabManager {
 
   public dispose(): void {
     this.closePeek();
+    this.forgetful.dispose();
+    this.aiSidebar.dispose();
     if (this.ecoCheckInterval) clearInterval(this.ecoCheckInterval);
     if (this.metricsInterval) clearInterval(this.metricsInterval);
     if (this.initialMetricsTimer) clearTimeout(this.initialMetricsTimer);

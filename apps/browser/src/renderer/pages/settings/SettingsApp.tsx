@@ -1,18 +1,23 @@
 import { createMemo, createSignal, For, onMount, Show, type Component } from 'solid-js';
 import {
+  AppWindow,
   Cloud,
   Cpu,
   Download,
+  ExternalLink,
   Film,
   FolderOpen,
   Globe,
   HardDriveDownload,
   Lock,
   Palette,
+  Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Shield,
+  ShieldCheck,
   Sliders,
   Trash2,
   Wifi,
@@ -21,14 +26,20 @@ import {
 import {
   type BrowserSettings,
   type ColorMode,
+  type CustomFilterListRecord,
+  type CustomNetworkRuleRecord,
   type DetectedBrowserProfile,
+  type FingerprintProtectionLevel,
   type ImportResult,
+  type InstalledPwaApp,
   type LayoutMode,
   type Locale,
   type NewTabWallpaper,
+  type SafetyCheckReport,
   type SearchEngineId,
   type SitePermissionRule,
   type SiteRulesOverview,
+  type SiteSearchEngine,
   type SyncBackendMode,
   type SyncConfig,
   type SyncRunResult,
@@ -50,7 +61,9 @@ type SettingsSectionId =
   | 'shield'
   | 'siteRules'
   | 'permissions'
+  | 'safety'
   | 'privacy'
+  | 'appsSearch'
   | 'sync'
   | 'importer'
   | 'general';
@@ -65,7 +78,23 @@ export const SettingsApp: Component = () => {
     customCosmetics: [],
     siteZooms: [],
     siteDarkModes: [],
+    forgetfulSites: [],
+    scriptBlockedSites: [],
   });
+  const [customLists, setCustomLists] = createSignal<CustomFilterListRecord[]>([]);
+  const [customRules, setCustomRules] = createSignal<CustomNetworkRuleRecord[]>([]);
+  const [newListName, setNewListName] = createSignal('');
+  const [newListUrl, setNewListUrl] = createSignal('');
+  const [newRuleText, setNewRuleText] = createSignal('');
+
+  const [siteSearchEngines, setSiteSearchEngines] = createSignal<SiteSearchEngine[]>([]);
+  const [newSsKeyword, setNewSsKeyword] = createSignal('');
+  const [newSsName, setNewSsName] = createSignal('');
+  const [newSsUrl, setNewSsUrl] = createSignal('');
+
+  const [installedApps, setInstalledApps] = createSignal<InstalledPwaApp[]>([]);
+  const [safetyReport, setSafetyReport] = createSignal<SafetyCheckReport | null>(null);
+  const [runningSafety, setRunningSafety] = createSignal(false);
   const [detectingBrowsers, setDetectingBrowsers] = createSignal(true);
   const [detectedBrowsers, setDetectedBrowsers] = createSignal<DetectedBrowserProfile[]>([]);
   const [importingId, setImportingId] = createSignal<string | null>(null);
@@ -92,6 +121,10 @@ export const SettingsApp: Component = () => {
   const refreshDynamicLists = () => {
     void api.listPermissions().then(setPermissions).catch(() => {});
     void api.listSiteRules().then(setSiteRules).catch(() => {});
+    void api.listCustomFilterLists().then(setCustomLists).catch(() => {});
+    void api.listCustomNetworkRules().then(setCustomRules).catch(() => {});
+    void api.listSiteSearchEngines().then(setSiteSearchEngines).catch(() => {});
+    void api.listInstalledPwaApps().then(setInstalledApps).catch(() => {});
   };
 
   const { api, snapshot, settings, dict, numLocale } = useInternalPage(
@@ -280,10 +313,12 @@ export const SettingsApp: Component = () => {
     return [
       { id: 'appearance' as const, label: s.navAppearance, icon: <Palette size={14} />, keywords: 'theme mica dark light layout bookmarks wallpaper clock speed dial' },
       { id: 'eco' as const, label: s.navEco, icon: <Cpu size={14} />, keywords: 'ram memory eco hibernate sleep audio pinned' },
-      { id: 'shield' as const, label: s.navShield, icon: <Shield size={14} />, keywords: 'adblock shield tracker utm https cookie youtube filter' },
-      { id: 'siteRules' as const, label: s.navSiteRules, icon: <Sliders size={14} />, keywords: 'override zoom dark mode cosmetic picker rule' },
+      { id: 'shield' as const, label: s.navShield, icon: <Shield size={14} />, keywords: 'adblock shield tracker utm https cookie youtube filter fingerprint farbling debounce amp gpc forgetful custom' },
+      { id: 'siteRules' as const, label: s.navSiteRules, icon: <Sliders size={14} />, keywords: 'override zoom dark mode cosmetic picker rule forgetful javascript' },
       { id: 'permissions' as const, label: s.navPermissions, icon: <Lock size={14} />, keywords: 'permission camera mic location widevine drm netflix' },
+      { id: 'safety' as const, label: s.navSafety, icon: <ShieldCheck size={14} />, keywords: 'safety check audit password weak reused extension risk' },
       { id: 'privacy' as const, label: s.navPrivacy, icon: <Trash2 size={14} />, keywords: 'clear browsing data cookies cache storage history' },
+      { id: 'appsSearch' as const, label: s.navAppsSearch, icon: <AppWindow size={14} />, keywords: 'pwa app install site search keyword shortcut' },
       { id: 'sync' as const, label: s.navSync, icon: <Cloud size={14} />, keywords: 'sync e2ee webdav onedrive drive vault passphrase' },
       { id: 'importer' as const, label: s.navImporter, icon: <HardDriveDownload size={14} />, keywords: 'import chrome edge brave bookmarks history' },
       { id: 'general' as const, label: s.navGeneral, icon: <Globe size={14} />, keywords: 'language search engine download folder ask reset version' },
@@ -394,6 +429,14 @@ export const SettingsApp: Component = () => {
                     <option value="vertical">{dict().settings.layoutVertical}</option>
                     <option value="horizontal">{dict().settings.layoutHorizontal}</option>
                   </select>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.sidebarAutoHide}</div>
+                  <ToggleSwitch
+                    checked={settings().sidebarAutoHide}
+                    onToggle={() => patch({ sidebarAutoHide: !settings().sidebarAutoHide })}
+                  />
                 </div>
 
                 <div class="setting-row">
@@ -584,6 +627,146 @@ export const SettingsApp: Component = () => {
                     onToggle={() => patch({ shieldYoutubeScriptlets: !settings().shieldYoutubeScriptlets })}
                   />
                 </div>
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.shieldFingerprint}</div>
+                  <select
+                    class="select-input"
+                    value={settings().shieldFingerprintLevel}
+                    onChange={(e) =>
+                      patch({ shieldFingerprintLevel: e.currentTarget.value as FingerprintProtectionLevel })
+                    }
+                  >
+                    <option value="off">{dict().settings.shieldFingerprintOff}</option>
+                    <option value="standard">{dict().settings.shieldFingerprintStandard}</option>
+                    <option value="strict">{dict().settings.shieldFingerprintStrict}</option>
+                  </select>
+                </div>
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.shieldDebounce}</div>
+                  <ToggleSwitch
+                    checked={settings().shieldDebounceUrls}
+                    onToggle={() => patch({ shieldDebounceUrls: !settings().shieldDebounceUrls })}
+                  />
+                </div>
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.shieldGpc}</div>
+                  <ToggleSwitch
+                    checked={settings().shieldGpcEnabled}
+                    onToggle={() => patch({ shieldGpcEnabled: !settings().shieldGpcEnabled })}
+                  />
+                </div>
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.shieldBlock3pCookies}</div>
+                  <ToggleSwitch
+                    checked={settings().shieldBlockThirdPartyCookies}
+                    onToggle={() =>
+                      patch({ shieldBlockThirdPartyCookies: !settings().shieldBlockThirdPartyCookies })
+                    }
+                  />
+                </div>
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.shieldForgetfulGlobal}</div>
+                  <ToggleSwitch
+                    checked={settings().shieldForgetfulGlobal}
+                    onToggle={() => patch({ shieldForgetfulGlobal: !settings().shieldForgetfulGlobal })}
+                  />
+                </div>
+
+                <div style={{ 'border-top': '1px solid var(--border-hairline)', 'padding-top': '14px', display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
+                  <div class="setting-label">{dict().settings.customFiltersTitle}</div>
+                  <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
+                    <input
+                      class="history-search"
+                      style={{ flex: '1 1 150px', height: '32px' }}
+                      placeholder={dict().settings.customFiltersNamePlaceholder}
+                      value={newListName()}
+                      onInput={(e) => setNewListName(e.currentTarget.value)}
+                    />
+                    <input
+                      class="history-search"
+                      style={{ flex: '2 1 240px', height: '32px' }}
+                      placeholder={dict().settings.customFiltersUrlPlaceholder}
+                      value={newListUrl()}
+                      onInput={(e) => setNewListUrl(e.currentTarget.value)}
+                    />
+                    <button
+                      class="action-btn"
+                      onClick={async () => {
+                        if (!newListUrl().trim()) return;
+                        setCustomLists(await api.addCustomFilterList({ name: newListName(), url: newListUrl() }));
+                        setNewListName('');
+                        setNewListUrl('');
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>{dict().settings.customFiltersAddList}</span>
+                    </button>
+                  </div>
+
+                  <For each={customLists()}>
+                    {(item) => (
+                      <div class="setting-row">
+                        <div style={{ 'min-width': 0 }}>
+                          <div class="setting-label">{item.name}</div>
+                          <div class="setting-desc tabular">
+                            {item.url} {item.ruleCount > 0 ? `· ${item.ruleCount.toLocaleString(numLocale())} rules` : ''}
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: '8px', 'align-items': 'center' }}>
+                          <ToggleSwitch
+                            checked={item.enabled}
+                            onToggle={async () => setCustomLists(await api.toggleCustomFilterList(item.id))}
+                          />
+                          <button
+                            class="chip-btn"
+                            onClick={async () => setCustomLists(await api.removeCustomFilterList(item.id))}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </For>
+
+                  <div style={{ display: 'flex', gap: '8px' }}>
+                    <input
+                      class="history-search"
+                      style={{ flex: 1, height: '32px' }}
+                      placeholder={dict().settings.customFiltersRulePlaceholder}
+                      value={newRuleText()}
+                      onInput={(e) => setNewRuleText(e.currentTarget.value)}
+                    />
+                    <button
+                      class="chip-btn"
+                      onClick={async () => {
+                        if (!newRuleText().trim()) return;
+                        setCustomRules(await api.addCustomNetworkRule(newRuleText()));
+                        setNewRuleText('');
+                      }}
+                    >
+                      <Plus size={13} />
+                      <span>{dict().settings.customFiltersAddRule}</span>
+                    </button>
+                  </div>
+
+                  <For each={customRules()}>
+                    {(r) => (
+                      <div class="setting-row">
+                        <span class="tabular selectable">{r.rule}</span>
+                        <button
+                          class="chip-btn"
+                          onClick={async () => setCustomRules(await api.removeCustomNetworkRule(r.id))}
+                        >
+                          <Trash2 size={12} />
+                        </button>
+                      </div>
+                    )}
+                  </For>
+
+                  <Show when={customLists().length === 0 && customRules().length === 0}>
+                    <div class="setting-desc">{dict().settings.customFiltersEmpty}</div>
+                  </Show>
+                </div>
               </section>
             </Show>
 
@@ -687,6 +870,286 @@ export const SettingsApp: Component = () => {
                             <Trash2 size={12} />
                             <span>{dict().common.delete}</span>
                           </button>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+
+                <div>
+                  <div class="setting-label" style={{ 'margin-bottom': '6px' }}>{dict().settings.siteRulesForgetful}</div>
+                  <Show
+                    when={siteRules().forgetfulSites.length > 0}
+                    fallback={<div class="setting-desc">{dict().settings.siteRulesEmpty}</div>}
+                  >
+                    <For each={siteRules().forgetfulSites}>
+                      {(dom) => (
+                        <div class="setting-row">
+                          <span class="tabular">{dom}</span>
+                          <button
+                            class="chip-btn"
+                            onClick={async () => {
+                              await api.toggleSiteForgetfulForDomain(dom);
+                              refreshDynamicLists();
+                            }}
+                          >
+                            <Trash2 size={12} />
+                            <span>{dict().common.delete}</span>
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+
+                <div>
+                  <div class="setting-label" style={{ 'margin-bottom': '6px' }}>{dict().settings.siteRulesScripts}</div>
+                  <Show
+                    when={siteRules().scriptBlockedSites.length > 0}
+                    fallback={<div class="setting-desc">{dict().settings.siteRulesEmpty}</div>}
+                  >
+                    <For each={siteRules().scriptBlockedSites}>
+                      {(dom) => (
+                        <div class="setting-row">
+                          <span class="tabular">{dom}</span>
+                          <button
+                            class="chip-btn"
+                            onClick={async () => {
+                              await api.toggleSiteScriptsForDomain(dom);
+                              refreshDynamicLists();
+                            }}
+                          >
+                            <Trash2 size={12} />
+                            <span>{dict().common.delete}</span>
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                </div>
+              </section>
+            </Show>
+
+            {/* Chrome Safety Check */}
+            <Show when={showSection('safety')}>
+              <section class="card-section">
+                <div class="section-title" style={{ 'justify-content': 'space-between' }}>
+                  <span style={{ display: 'inline-flex', 'align-items': 'center', gap: '8px' }}>
+                    <ShieldCheck size={16} color="var(--accent)" />
+                    <span>{dict().safetyCheck.title}</span>
+                  </span>
+                  <button
+                    class="action-btn"
+                    disabled={runningSafety()}
+                    onClick={async () => {
+                      setRunningSafety(true);
+                      try {
+                        setSafetyReport(await api.runSafetyCheck());
+                      } finally {
+                        setRunningSafety(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13} />
+                    <span>{dict().safetyCheck.runButton}</span>
+                  </button>
+                </div>
+                <div class="setting-desc">{dict().safetyCheck.subtitle}</div>
+
+                <Show when={safetyReport()}>
+                  {(rep) => (
+                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '12px' }}>
+                      <div class="metrics-strip">
+                        <div class="metric-card">
+                          <div
+                            class="metric-val tabular"
+                            style={{ color: rep().score >= 80 ? 'var(--status-ok)' : 'var(--status-warn)' }}
+                          >
+                            {rep().score}/100
+                          </div>
+                          <div class="metric-lbl">{dict().safetyCheck.scoreLabel}</div>
+                        </div>
+                        <div class="metric-card">
+                          <div class="metric-val tabular">{rep().weakPasswords.length}</div>
+                          <div class="metric-lbl">{dict().safetyCheck.weakPasswords}</div>
+                        </div>
+                        <div class="metric-card">
+                          <div class="metric-val tabular">{rep().reusedPasswords.length}</div>
+                          <div class="metric-lbl">{dict().safetyCheck.reusedPasswords}</div>
+                        </div>
+                        <div class="metric-card">
+                          <div class="metric-val tabular">{rep().riskyExtensions.length}</div>
+                          <div class="metric-lbl">{dict().safetyCheck.riskyExtensions}</div>
+                        </div>
+                      </div>
+
+                      <Show
+                        when={
+                          rep().weakPasswords.length === 0 &&
+                          rep().reusedPasswords.length === 0 &&
+                          rep().riskyExtensions.length === 0 &&
+                          rep().shieldIssues.length === 0
+                        }
+                      >
+                        <div style={{ color: 'var(--status-ok)', 'font-size': '13px', 'font-weight': 500 }}>
+                          {dict().safetyCheck.allGood}
+                        </div>
+                      </Show>
+
+                      <Show when={rep().weakPasswords.length > 0}>
+                        <div>
+                          <div class="setting-label" style={{ 'margin-bottom': '4px' }}>
+                            {dict().safetyCheck.weakPasswords}
+                          </div>
+                          <For each={rep().weakPasswords}>
+                            {(w) => (
+                              <div class="setting-row">
+                                <span>
+                                  <strong>{w.domain}</strong> ({w.username}) — {w.reason}
+                                </span>
+                                <button class="chip-btn" onClick={() => void api.createTab('min://passwords')}>
+                                  {dict().safetyCheck.openVault}
+                                </button>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+
+                      <Show when={rep().riskyExtensions.length > 0}>
+                        <div>
+                          <div class="setting-label" style={{ 'margin-bottom': '4px' }}>
+                            {dict().safetyCheck.riskyExtensions}
+                          </div>
+                          <For each={rep().riskyExtensions}>
+                            {(ex) => (
+                              <div class="setting-row">
+                                <span>
+                                  <strong>{ex.name}</strong> — {ex.reasons.join(' · ')}
+                                </span>
+                                <button class="chip-btn" onClick={() => void api.createTab('min://extensions')}>
+                                  {dict().safetyCheck.openExtensions}
+                                </button>
+                              </div>
+                            )}
+                          </For>
+                        </div>
+                      </Show>
+
+                      <Show when={rep().shieldIssues.length > 0}>
+                        <div>
+                          <div class="setting-label" style={{ 'margin-bottom': '4px' }}>
+                            {dict().safetyCheck.shieldIssues}
+                          </div>
+                          <For each={rep().shieldIssues}>
+                            {(issue) => <div class="setting-desc">• {issue}</div>}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
+                  )}
+                </Show>
+              </section>
+            </Show>
+
+            {/* Web Apps (PWA) & Custom Site Search Keywords */}
+            <Show when={showSection('appsSearch')}>
+              <section class="card-section">
+                <div class="section-title">
+                  <Search size={16} color="var(--accent)" />
+                  <span>{dict().settings.siteSearchTitle}</span>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
+                  <input
+                    class="history-search"
+                    style={{ width: '110px', height: '32px' }}
+                    placeholder={dict().settings.siteSearchKeywordPlaceholder}
+                    value={newSsKeyword()}
+                    onInput={(e) => setNewSsKeyword(e.currentTarget.value)}
+                  />
+                  <input
+                    class="history-search"
+                    style={{ width: '150px', height: '32px' }}
+                    placeholder={dict().settings.siteSearchNamePlaceholder}
+                    value={newSsName()}
+                    onInput={(e) => setNewSsName(e.currentTarget.value)}
+                  />
+                  <input
+                    class="history-search"
+                    style={{ flex: 1, 'min-width': '220px', height: '32px' }}
+                    placeholder={dict().settings.siteSearchUrlPlaceholder}
+                    value={newSsUrl()}
+                    onInput={(e) => setNewSsUrl(e.currentTarget.value)}
+                  />
+                  <button
+                    class="action-btn"
+                    onClick={async () => {
+                      if (!newSsKeyword().trim() || !newSsUrl().trim()) return;
+                      setSiteSearchEngines(
+                        await api.addSiteSearchEngine({
+                          name: newSsName(),
+                          keyword: newSsKeyword(),
+                          urlTemplate: newSsUrl(),
+                        }),
+                      );
+                      setNewSsKeyword('');
+                      setNewSsName('');
+                      setNewSsUrl('');
+                    }}
+                  >
+                    <Plus size={13} />
+                    <span>{dict().settings.siteSearchAdd}</span>
+                  </button>
+                </div>
+
+                <For each={siteSearchEngines()}>
+                  {(ss) => (
+                    <div class="setting-row">
+                      <div style={{ 'min-width': 0 }}>
+                        <div class="setting-label">
+                          <span class="badge-pill" style={{ 'margin-right': '6px' }}>{ss.keyword}</span>
+                          {ss.name}
+                        </div>
+                        <div class="setting-desc tabular">{ss.urlTemplate}</div>
+                      </div>
+                      <button
+                        class="chip-btn"
+                        onClick={async () => setSiteSearchEngines(await api.removeSiteSearchEngine(ss.id))}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                  )}
+                </For>
+
+                <div style={{ 'border-top': '1px solid var(--border-hairline)', 'padding-top': '14px', display: 'flex', 'flex-direction': 'column', gap: '8px' }}>
+                  <div class="section-title" style={{ 'margin-bottom': '2px' }}>
+                    <AppWindow size={15} color="var(--accent)" />
+                    <span>{dict().settings.pwaTitle}</span>
+                  </div>
+                  <Show
+                    when={installedApps().length > 0}
+                    fallback={<div class="setting-desc">{dict().settings.pwaEmpty}</div>}
+                  >
+                    <For each={installedApps()}>
+                      {(pwa) => (
+                        <div class="setting-row">
+                          <div>
+                            <div class="setting-label">{pwa.name}</div>
+                            <div class="setting-desc">{pwa.url}</div>
+                          </div>
+                          <div style={{ display: 'flex', gap: '6px' }}>
+                            <button class="chip-btn" onClick={() => void api.launchInstalledPwaApp(pwa.id)}>
+                              <ExternalLink size={12} />
+                              <span>{dict().settings.pwaLaunch}</span>
+                            </button>
+                            <button
+                              class="chip-btn"
+                              onClick={async () => setInstalledApps(await api.removeInstalledPwaApp(pwa.id))}
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
                         </div>
                       )}
                     </For>
@@ -1023,6 +1486,23 @@ export const SettingsApp: Component = () => {
                   >
                     <option value="vi">Tiếng Việt</option>
                     <option value="en">English</option>
+                  </select>
+                </div>
+
+                <div class="setting-row">
+                  <div class="setting-label">{dict().settings.translateTargetLang}</div>
+                  <select
+                    class="select-input"
+                    value={settings().translateTargetLang}
+                    onChange={(e) => patch({ translateTargetLang: e.currentTarget.value })}
+                  >
+                    <option value="vi">Tiếng Việt (vi)</option>
+                    <option value="en">English (en)</option>
+                    <option value="ja">日本語 (ja)</option>
+                    <option value="ko">한국어 (ko)</option>
+                    <option value="zh-CN">中文 (zh-CN)</option>
+                    <option value="fr">Français (fr)</option>
+                    <option value="de">Deutsch (de)</option>
                   </select>
                 </div>
 
