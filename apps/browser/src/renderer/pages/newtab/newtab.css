@@ -50,6 +50,10 @@
   pointer-events: none;
 }
 
+:root[data-mode='light'] .ntp-grain {
+  background-image: radial-gradient(rgba(20, 32, 44, 0.08) 1px, transparent 0);
+}
+
 .ntp-content {
   position: relative;
   z-index: 2;
@@ -129,11 +133,11 @@
   color: var(--text-secondary);
 }
 
-/* Curated 2x4 Speed Dial Grid */
+/* Curated Responsive Speed Dial Grid */
 .ntp-dial-grid {
   width: min(584px, 100%);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
   gap: 12px;
 }
 
@@ -190,6 +194,44 @@
   color: var(--text-primary);
 }
 
+.ntp-dial-card.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.ntp-dial-icon img {
+  width: 18px;
+  height: 18px;
+  object-fit: contain;
+  border-radius: 3px;
+}
+
+.ntp-dial-edit {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.ntp-dial-card:hover .ntp-dial-edit,
+.ntp-dial-card:focus-within .ntp-dial-edit,
+.ntp-dial-card:focus-within .ntp-dial-del {
+  opacity: 1;
+}
+
+.ntp-dial-edit:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
 .ntp-dial-del {
   position: absolute;
   top: 6px;
@@ -214,13 +256,17 @@
   color: var(--text-primary);
 }
 
-.ntp-dial-add {
-  border-style: dashed;
-  opacity: 0.62;
-}
-
-.ntp-dial-add:hover {
-  opacity: 1;
+.ntp-incognito-card {
+  max-width: 480px;
+  padding: 24px 26px;
+  border-radius: var(--radius-lg);
+  background: rgba(24, 30, 38, 0.72);
+  border: 1px solid var(--border-strong);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
 }
 
 /* Whisper-quiet bottom-left Add Shortcut button */

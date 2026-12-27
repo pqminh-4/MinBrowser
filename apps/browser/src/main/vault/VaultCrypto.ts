@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomInt, scryptSync } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes, randomInt, scrypt, scryptSync } from 'node:crypto';
 
 export interface EncryptedBlob {
   ciphertextB64: string;
@@ -49,32 +49,67 @@ export function deriveKeyFromPassphrase(passphrase: string, salt: Buffer): Buffe
   return scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
 }
 
+export function deriveKeyFromPassphraseAsync(passphrase: string, salt: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(passphrase, salt, 32, { N: 16384, r: 8, p: 1 }, (err, derivedKey) => {
+      if (err) reject(err);
+      else resolve(derivedKey);
+    });
+  });
+}
+
 export function normalizeOrigin(rawUrl: string): string | null {
   try {
-    const u = new URL(rawUrl.includes('://') ? rawUrl : `https://${rawUrl}`);
+    const trimmed = rawUrl.trim();
+    if (!trimmed || /\s/.test(trimmed)) return null;
+    const candidate = trimmed.includes('://') ? trimmed : `https://${trimmed}`;
+    const u = new URL(candidate);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.hostname || (!u.hostname.includes('.') && u.hostname !== 'localhost')) return null;
     return u.origin;
   } catch {
     return null;
   }
 }
 
-export function generateStrongPassword(length = 20): string {
-  const safeLen = Math.max(12, Math.min(48, length));
+export interface PasswordGeneratorOptions {
+  length?: number;
+  uppercase?: boolean;
+  digits?: boolean;
+  symbols?: boolean;
+}
+
+export function generateStrongPassword(lengthOrOpts: number | PasswordGeneratorOptions = 20): string {
+  const opts: PasswordGeneratorOptions =
+    typeof lengthOrOpts === 'number' ? { length: lengthOrOpts } : lengthOrOpts;
+  const safeLen = Math.max(8, Math.min(64, opts.length ?? 20));
+  const useUpper = opts.uppercase !== false;
+  const useDigits = opts.digits !== false;
+  const useSymbols = opts.symbols !== false;
+
   const lower = 'abcdefghijkmnopqrstuvwxyz';
   const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
   const digits = '23456789';
   const symbols = '!@#$%^&*-_=+?';
-  const all = lower + upper + digits + symbols;
 
-  const chars: string[] = [
-    lower[randomInt(lower.length)],
-    upper[randomInt(upper.length)],
-    digits[randomInt(digits.length)],
-    symbols[randomInt(symbols.length)],
-  ];
+  const required: string[] = [lower[randomInt(lower.length)]];
+  let pool = lower;
+  if (useUpper) {
+    required.push(upper[randomInt(upper.length)]);
+    pool += upper;
+  }
+  if (useDigits) {
+    required.push(digits[randomInt(digits.length)]);
+    pool += digits;
+  }
+  if (useSymbols) {
+    required.push(symbols[randomInt(symbols.length)]);
+    pool += symbols;
+  }
+
+  const chars = [...required];
   while (chars.length < safeLen) {
-    chars.push(all[randomInt(all.length)]);
+    chars.push(pool[randomInt(pool.length)]);
   }
   // Fisher-Yates shuffle using CSPRNG randomInt
   for (let i = chars.length - 1; i > 0; i--) {

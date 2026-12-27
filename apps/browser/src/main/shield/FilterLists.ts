@@ -133,62 +133,94 @@ export const BUILTIN_BASELINE_RULES: string[] = [
 ];
 
 /**
- * Lightweight, safe YouTube ad-skipper & anti-adblock mitigation scriptlet
- * injected ONLY on youtube.com when `shieldYoutubeScriptlets` is enabled.
+ * Low-CPU YouTube ad-skipper & anti-adblock mitigation scriptlet injected via
+ * main-world `webContents.executeJavaScript(..., true)` so Trusted Types / CSP never block it.
+ * Uses a throttled MutationObserver and pauses completely when the tab is hidden.
  */
 export const YOUTUBE_SHIELD_SCRIPT = `
 (() => {
   if (window.__minYtShieldActive) return;
   window.__minYtShieldActive = true;
 
-  const hideStyle = document.createElement('style');
-  hideStyle.id = 'min-yt-shield-css';
-  hideStyle.textContent = \`
-    ytd-ad-slot-renderer,
-    ytd-in-feed-ad-layout-renderer,
-    ytd-promoted-sparkles-web-renderer,
-    ytd-promoted-video-renderer,
-    ytd-display-ad-renderer,
-    ytd-companion-slot-renderer,
-    ytd-banner-promo-renderer,
-    #player-ads,
-    #masthead-ad,
-    .ytp-ad-overlay-container,
-    .ytp-ad-text-overlay,
-    ytd-enforcement-message-view-model,
-    tp-yt-paper-dialog:has(ytd-enforcement-message-view-model) {
-      display: none !important;
-    }
-  \`;
-  (document.head || document.documentElement).appendChild(hideStyle);
+  if (!document.getElementById('min-yt-shield-css')) {
+    const hideStyle = document.createElement('style');
+    hideStyle.id = 'min-yt-shield-css';
+    hideStyle.textContent = \`
+      ytd-ad-slot-renderer,
+      ytd-in-feed-ad-layout-renderer,
+      ytd-promoted-sparkles-web-renderer,
+      ytd-promoted-video-renderer,
+      ytd-display-ad-renderer,
+      ytd-companion-slot-renderer,
+      ytd-banner-promo-renderer,
+      #player-ads,
+      #masthead-ad,
+      .ytp-ad-overlay-container,
+      .ytp-ad-text-overlay,
+      ytd-enforcement-message-view-model,
+      tp-yt-paper-dialog:has(ytd-enforcement-message-view-model) {
+        display: none !important;
+      }
+    \`;
+    (document.head || document.documentElement).appendChild(hideStyle);
+  }
 
-  const skipActiveAd = () => {
+  let scheduled = false;
+  let wasMutedByShield = false;
+
+  const runSkipCheck = () => {
+    scheduled = false;
+    if (document.hidden) return;
+
     const player = document.querySelector('#movie_player');
     const video = document.querySelector('video.html5-main-video');
     if (player && player.classList.contains('ad-showing') && video) {
-      video.muted = true;
+      if (!video.muted) {
+        video.muted = true;
+        wasMutedByShield = true;
+      }
       if (Number.isFinite(video.duration) && video.duration > 0) {
         video.currentTime = video.duration;
       }
       video.playbackRate = 16;
+    } else if (wasMutedByShield && video) {
+      video.muted = false;
+      video.playbackRate = 1;
+      wasMutedByShield = false;
     }
+
     const skipBtn = document.querySelector(
       '.ytp-ad-skip-button, .ytp-ad-skip-button-modern, .ytp-skip-ad-button'
     );
     if (skipBtn instanceof HTMLElement) {
       skipBtn.click();
     }
-    const backdrop = document.querySelector('tp-yt-iron-overlay-backdrop');
+
     const enforcement = document.querySelector('ytd-enforcement-message-view-model');
-    if (enforcement && backdrop instanceof HTMLElement) {
-      backdrop.remove();
+    if (enforcement) {
+      const dialog = enforcement.closest('tp-yt-paper-dialog');
+      if (dialog instanceof HTMLElement) dialog.remove();
+      const backdrop = document.querySelector('tp-yt-iron-overlay-backdrop');
+      if (backdrop instanceof HTMLElement) backdrop.remove();
       if (video && video.paused) video.play().catch(() => {});
     }
   };
 
-  const observer = new MutationObserver(skipActiveAd);
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
-  setInterval(skipActiveAd, 450);
+  const scheduleCheck = () => {
+    if (scheduled || document.hidden) return;
+    scheduled = true;
+    setTimeout(runSkipCheck, 150);
+  };
+
+  const observer = new MutationObserver(scheduleCheck);
+  const root = document.body || document.documentElement;
+  if (root) {
+    observer.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scheduleCheck();
+  });
+  runSkipCheck();
 })();
 `;
 

@@ -10,6 +10,7 @@ target/
 
 # Logs & local DB
 *.log
+*.tmp
 *.db
 *.db-wal
 *.db-shm

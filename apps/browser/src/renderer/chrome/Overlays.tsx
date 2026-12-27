@@ -1,5 +1,6 @@
-import { createEffect, createMemo, createSignal, For, Show, type Component } from 'solid-js';
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Component } from 'solid-js';
 import {
+  AppWindow,
   Bookmark,
   BookOpen,
   Camera,
@@ -10,6 +11,7 @@ import {
   Download,
   EyeOff,
   FileDown,
+  FileText,
   Globe,
   History,
   KeyRound,
@@ -17,8 +19,10 @@ import {
   Moon,
   PictureInPicture2,
   Plus,
+  Printer,
   Puzzle,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
   Shield,
@@ -27,6 +31,8 @@ import {
   Terminal,
   Trash2,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-solid';
 import {
   getDict,
@@ -49,7 +55,9 @@ interface ActionItem {
   sub: string;
   icon:
     | 'plus'
+    | 'window'
     | 'incognito'
+    | 'reopen'
     | 'layout'
     | 'split'
     | 'moon'
@@ -60,11 +68,15 @@ interface ActionItem {
     | 'pip'
     | 'shot'
     | 'picker'
+    | 'print'
     | 'pdf'
+    | 'zoom-in'
+    | 'zoom-out'
     | 'bookmarks'
     | 'passwords'
     | 'downloads'
     | 'extensions'
+    | 'notes'
     | 'settings'
     | 'history'
     | 'devtools';
@@ -74,11 +86,13 @@ interface ActionItem {
 export const Overlays: Component<OverlaysProps> = (props) => {
   const api = window.minBrowser!;
   const dict = createMemo(() => getDict(props.snapshot.settings.locale));
+  const numLocale = createMemo(() => (props.snapshot.settings.locale === 'vi' ? 'vi-VN' : 'en-US'));
 
   const [query, setQuery] = createSignal('');
   const [suggestions, setSuggestions] = createSignal<OmniboxSuggestion[]>([]);
   const [selectedIndex, setSelectedIndex] = createSignal(0);
   const [updatingFilters, setUpdatingFilters] = createSignal(false);
+  const [filterNotice, setFilterNotice] = createSignal('');
 
   let inputRef: HTMLInputElement | undefined;
 
@@ -92,21 +106,33 @@ export const Overlays: Component<OverlaysProps> = (props) => {
         inputRef?.select();
       });
     }
+    if (props.kind === 'shield') {
+      setFilterNotice('');
+    }
   });
 
+  // Fixed SolidJS cleanup (onCleanup instead of returning function) + 100ms debounce
   createEffect(() => {
     const q = query();
-    if (props.kind !== 'command' && props.kind !== 'omnibox') return;
+    const kind = props.kind;
+    if (kind !== 'command' && kind !== 'omnibox') return;
     let active = true;
-    void api.getOmniboxSuggestions(q).then((res) => {
-      if (active) {
-        setSuggestions(res);
-        setSelectedIndex(0);
-      }
-    });
-    return () => {
+    const timer = setTimeout(() => {
+      void api
+        .getOmniboxSuggestions(q)
+        .then((res) => {
+          if (active) {
+            setSuggestions(res);
+            setSelectedIndex(0);
+          }
+        })
+        .catch(() => {});
+    }, q ? 90 : 0);
+
+    onCleanup(() => {
       active = false;
-    };
+      clearTimeout(timer);
+    });
   });
 
   const quickActions = createMemo<ActionItem[]>(() => {
@@ -121,11 +147,25 @@ export const Overlays: Component<OverlaysProps> = (props) => {
         run: () => void api.createTab('min://newtab'),
       },
       {
+        id: 'act-newwin',
+        label: d.actionNewWindow,
+        sub: 'Ctrl+N',
+        icon: 'window',
+        run: () => void api.openNewWindow(),
+      },
+      {
         id: 'act-incognito',
         label: d.actionNewIncognito,
         sub: 'Ctrl+Shift+N',
         icon: 'incognito',
         run: () => void api.openIncognitoWindow(),
+      },
+      {
+        id: 'act-reopen',
+        label: d.actionReopenClosed,
+        sub: 'Ctrl+Shift+T',
+        icon: 'reopen',
+        run: () => void api.reopenClosedTab(),
       },
       {
         id: 'act-find',
@@ -211,6 +251,27 @@ export const Overlays: Component<OverlaysProps> = (props) => {
           }),
       },
       {
+        id: 'act-zoom-in',
+        label: d.actionZoomIn,
+        sub: 'Ctrl++',
+        icon: 'zoom-in',
+        run: () => void api.zoomIn(),
+      },
+      {
+        id: 'act-zoom-out',
+        label: d.actionZoomOut,
+        sub: 'Ctrl+-',
+        icon: 'zoom-out',
+        run: () => void api.zoomOut(),
+      },
+      {
+        id: 'act-print',
+        label: d.actionPrint,
+        sub: 'Ctrl+P',
+        icon: 'print',
+        run: () => void api.printPage(),
+      },
+      {
         id: 'act-pdf',
         label: d.actionExportPdf,
         sub: 'PDF',
@@ -230,6 +291,13 @@ export const Overlays: Component<OverlaysProps> = (props) => {
         sub: 'min://passwords · AES-256-GCM',
         icon: 'passwords',
         run: () => void api.createTab('min://passwords'),
+      },
+      {
+        id: 'act-notes',
+        label: d.actionNotes,
+        sub: 'min://notes · Markdown',
+        icon: 'notes',
+        run: () => void api.createTab('min://notes'),
       },
       {
         id: 'act-downloads',
@@ -269,18 +337,33 @@ export const Overlays: Component<OverlaysProps> = (props) => {
     ];
 
     const q = query().trim().toLowerCase();
-    if (!q) return props.kind === 'command' ? all : all.slice(0, 3);
+    if (!q) return props.kind === 'command' ? all : all.slice(0, 4);
     return all.filter((a) => a.label.toLowerCase().includes(q) || a.sub.toLowerCase().includes(q));
   });
 
   type UnifiedItem =
-    | { type: 'suggestion'; item: OmniboxSuggestion }
-    | { type: 'action'; item: ActionItem };
+    | { type: 'suggestion'; item: OmniboxSuggestion; section?: string }
+    | { type: 'action'; item: ActionItem; section?: string };
 
   const unifiedList = createMemo<UnifiedItem[]>(() => {
-    const sugItems: UnifiedItem[] = suggestions().map((item) => ({ type: 'suggestion', item }));
-    const actItems: UnifiedItem[] = quickActions().map((item) => ({ type: 'action', item }));
-    return [...sugItems, ...actItems];
+    const cp = dict().commandPalette;
+    const sugs = suggestions();
+    const tabSugs = sugs.filter((s) => s.kind === 'tab');
+    const otherSugs = sugs.filter((s) => s.kind !== 'tab');
+    const out: UnifiedItem[] = [];
+
+    otherSugs.forEach((item, idx) => {
+      const showHeader = idx === 0 && (item.kind === 'history' || item.kind === 'bookmark');
+      out.push({ type: 'suggestion', item, section: showHeader ? cp.sectionHistory : undefined });
+    });
+    tabSugs.forEach((item, idx) => {
+      out.push({ type: 'suggestion', item, section: idx === 0 ? cp.sectionTabs : undefined });
+    });
+    quickActions().forEach((item, idx) => {
+      out.push({ type: 'action', item, section: idx === 0 ? cp.sectionActions : undefined });
+    });
+
+    return out;
   });
 
   const executeEntry = (entry: UnifiedItem | undefined) => {
@@ -328,53 +411,43 @@ export const Overlays: Component<OverlaysProps> = (props) => {
 
   const renderActionIcon = (icon: ActionItem['icon']) => {
     switch (icon) {
-      case 'plus':
-        return <Plus size={15} />;
-      case 'incognito':
-        return <EyeOff size={15} />;
-      case 'find':
-        return <Search size={15} />;
-      case 'reader':
-        return <BookOpen size={15} />;
-      case 'dark':
-        return <SunMoon size={15} />;
-      case 'pip':
-        return <PictureInPicture2 size={15} />;
-      case 'shot':
-        return <Camera size={15} />;
-      case 'picker':
-        return <Crosshair size={15} />;
-      case 'layout':
-        return <LayoutPanelLeft size={15} />;
-      case 'split':
-        return <Columns2 size={15} />;
-      case 'moon':
-        return <Moon size={15} />;
-      case 'theme':
-        return <SunMoon size={15} />;
-      case 'pdf':
-        return <FileDown size={15} />;
-      case 'bookmarks':
-        return <Bookmark size={15} />;
-      case 'passwords':
-        return <KeyRound size={15} />;
-      case 'downloads':
-        return <Download size={15} />;
-      case 'extensions':
-        return <Puzzle size={15} />;
-      case 'settings':
-        return <Settings size={15} />;
-      case 'history':
-        return <History size={15} />;
-      case 'devtools':
-        return <Terminal size={15} />;
+      case 'plus': return <Plus size={15} />;
+      case 'window': return <AppWindow size={15} />;
+      case 'incognito': return <EyeOff size={15} />;
+      case 'reopen': return <RotateCcw size={15} />;
+      case 'find': return <Search size={15} />;
+      case 'reader': return <BookOpen size={15} />;
+      case 'dark': return <SunMoon size={15} />;
+      case 'pip': return <PictureInPicture2 size={15} />;
+      case 'shot': return <Camera size={15} />;
+      case 'picker': return <Crosshair size={15} />;
+      case 'layout': return <LayoutPanelLeft size={15} />;
+      case 'split': return <Columns2 size={15} />;
+      case 'moon': return <Moon size={15} />;
+      case 'theme': return <SunMoon size={15} />;
+      case 'print': return <Printer size={15} />;
+      case 'pdf': return <FileDown size={15} />;
+      case 'zoom-in': return <ZoomIn size={15} />;
+      case 'zoom-out': return <ZoomOut size={15} />;
+      case 'bookmarks': return <Bookmark size={15} />;
+      case 'passwords': return <KeyRound size={15} />;
+      case 'notes': return <FileText size={15} />;
+      case 'downloads': return <Download size={15} />;
+      case 'extensions': return <Puzzle size={15} />;
+      case 'settings': return <Settings size={15} />;
+      case 'history': return <History size={15} />;
+      case 'devtools': return <Terminal size={15} />;
     }
   };
 
   const handleUpdateFilters = async () => {
     setUpdatingFilters(true);
+    setFilterNotice('');
     try {
-      await api.updateShieldFilters();
+      const res = await api.updateShieldFilters();
+      setFilterNotice(res?.updated ? dict().shield.updateOk : dict().shield.updateFail);
+    } catch {
+      setFilterNotice(dict().shield.updateFail);
     } finally {
       setUpdatingFilters(false);
     }
@@ -410,40 +483,45 @@ export const Overlays: Component<OverlaysProps> = (props) => {
             <div class="command-results">
               <For each={unifiedList()}>
                 {(entry, index) => (
-                  <button
-                    class="command-item"
-                    classList={{ selected: selectedIndex() === index() }}
-                    onMouseEnter={() => setSelectedIndex(index())}
-                    onClick={() => executeEntry(entry)}
-                  >
-                    <Show
-                      when={entry.type === 'suggestion'}
-                      fallback={renderActionIcon((entry as { type: 'action'; item: ActionItem }).item.icon)}
+                  <>
+                    <Show when={entry.section}>
+                      <div class="command-group-label">{entry.section}</div>
+                    </Show>
+                    <button
+                      class="command-item"
+                      classList={{ selected: selectedIndex() === index() }}
+                      onMouseEnter={() => setSelectedIndex(index())}
+                      onClick={() => executeEntry(entry)}
                     >
-                      {(() => {
-                        const s = (entry as { type: 'suggestion'; item: OmniboxSuggestion }).item;
-                        if (s.kind === 'history') return <Clock size={15} />;
-                        if (s.kind === 'bookmark') return <Bookmark size={15} color="var(--accent)" />;
-                        if (s.kind === 'search' || s.kind === 'bang') return <Search size={15} />;
-                        return <Globe size={15} />;
-                      })()}
-                    </Show>
+                      <Show
+                        when={entry.type === 'suggestion'}
+                        fallback={renderActionIcon((entry as { type: 'action'; item: ActionItem }).item.icon)}
+                      >
+                        {(() => {
+                          const s = (entry as { type: 'suggestion'; item: OmniboxSuggestion }).item;
+                          if (s.kind === 'history') return <Clock size={15} />;
+                          if (s.kind === 'bookmark') return <Bookmark size={15} color="var(--accent)" />;
+                          if (s.kind === 'search' || s.kind === 'bang') return <Search size={15} />;
+                          return <Globe size={15} />;
+                        })()}
+                      </Show>
 
-                    <div class="command-item-main">
-                      <div class="command-item-title">
-                        {entry.type === 'suggestion' ? entry.item.title : entry.item.label}
+                      <div class="command-item-main">
+                        <div class="command-item-title">
+                          {entry.type === 'suggestion' ? entry.item.title : entry.item.label}
+                        </div>
+                        <div class="command-item-sub">
+                          {entry.type === 'suggestion' ? entry.item.subtitle : entry.item.sub}
+                        </div>
                       </div>
-                      <div class="command-item-sub">
-                        {entry.type === 'suggestion' ? entry.item.subtitle : entry.item.sub}
-                      </div>
-                    </div>
 
-                    <Show when={entry.type === 'suggestion' && entry.item.badge}>
-                      <span class="kbd-chip">
-                        {(entry as { type: 'suggestion'; item: OmniboxSuggestion }).item.badge}
-                      </span>
-                    </Show>
-                  </button>
+                      <Show when={entry.type === 'suggestion' && entry.item.badge}>
+                        <span class="kbd-chip">
+                          {(entry as { type: 'suggestion'; item: OmniboxSuggestion }).item.badge}
+                        </span>
+                      </Show>
+                    </button>
+                  </>
                 )}
               </For>
             </div>
@@ -482,11 +560,11 @@ export const Overlays: Component<OverlaysProps> = (props) => {
 
             <div class="stat-grid">
               <div class="stat-box">
-                <div class="stat-value tabular">{props.snapshot.shield.activeTabBlocked.toLocaleString('vi-VN')}</div>
+                <div class="stat-value tabular">{props.snapshot.shield.activeTabBlocked.toLocaleString(numLocale())}</div>
                 <div class="stat-label">{dict().shield.blockedOnPage}</div>
               </div>
               <div class="stat-box">
-                <div class="stat-value tabular">{props.snapshot.shield.totalBlocked.toLocaleString('vi-VN')}</div>
+                <div class="stat-value tabular">{props.snapshot.shield.totalBlocked.toLocaleString(numLocale())}</div>
                 <div class="stat-label">{dict().shield.totalBlocked}</div>
               </div>
             </div>
@@ -499,7 +577,7 @@ export const Overlays: Component<OverlaysProps> = (props) => {
                     : dict().shield.engineFallback}
                 </span>
                 <span class="tabular" style={{ color: 'var(--text-muted)' }}>
-                  {props.snapshot.shield.ruleCount.toLocaleString('vi-VN')} {dict().shield.rulesLoaded} ·{' '}
+                  {props.snapshot.shield.ruleCount.toLocaleString(numLocale())} {dict().shield.rulesLoaded} ·{' '}
                   {props.snapshot.shield.engineLoadMs}ms
                 </span>
               </div>
@@ -535,7 +613,6 @@ export const Overlays: Component<OverlaysProps> = (props) => {
               </Show>
             </div>
 
-            {/* Visual Element Picker & Saved Custom Hidden Elements */}
             <Show when={props.snapshot.shield.activeTabDomain && !props.snapshot.shield.activeTabDomain.startsWith('min://')}>
               <button
                 class="primary-btn"
@@ -564,7 +641,7 @@ export const Overlays: Component<OverlaysProps> = (props) => {
                         <button
                           class="tab-micro-btn always-visible"
                           onClick={() => void api.deleteCustomSelector(rule.id)}
-                          title="Delete"
+                          title={dict().common.delete}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -575,12 +652,16 @@ export const Overlays: Component<OverlaysProps> = (props) => {
               </div>
             </Show>
 
+            <Show when={filterNotice()}>
+              <div style={{ 'font-size': '11.5px', color: 'var(--accent-text)' }}>{filterNotice()}</div>
+            </Show>
+
             <div style={{ display: 'flex', gap: '8px' }}>
               <button class="primary-btn" style={{ flex: 1 }} onClick={handleUpdateFilters} disabled={updatingFilters()}>
                 <RefreshCw size={14} />
                 <span>{updatingFilters() ? dict().shield.updating : dict().shield.updateFilters}</span>
               </button>
-              <button class="icon-btn" onClick={props.onClose} title="Close">
+              <button class="icon-btn" onClick={props.onClose} title={dict().common.close}>
                 <X size={16} />
               </button>
             </div>
@@ -594,7 +675,7 @@ export const Overlays: Component<OverlaysProps> = (props) => {
                 <Cpu size={17} color="var(--accent)" />
                 <span>{dict().eco.title}</span>
               </div>
-              <button class="icon-btn" onClick={props.onClose}>
+              <button class="icon-btn" onClick={props.onClose} title={dict().common.close}>
                 <X size={16} />
               </button>
             </div>

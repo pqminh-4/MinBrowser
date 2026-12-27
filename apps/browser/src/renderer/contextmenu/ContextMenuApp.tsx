@@ -92,12 +92,30 @@ function renderIcon(name?: ContextMenuIconName) {
   }
 }
 
+function estimateSubHeight(items: ContextMenuItemDescriptor[]): number {
+  let h = 14;
+  for (const it of items) {
+    if (it.type === 'separator') h += 9;
+    else if (it.type === 'header') h += 24;
+    else h += 31;
+  }
+  return h;
+}
+
 export const ContextMenuApp: Component = () => {
   const api = window.minContextMenu!;
   const [payload, setPayload] = createSignal<ContextMenuRenderPayload | null>(null);
   const [activeSubId, setActiveSubId] = createSignal<string | null>(null);
-  const [subTopOffset, setSubTopOffset] = createSignal(0);
+  const [subTop, setSubTop] = createSignal(10);
   const [focusedId, setFocusedId] = createSignal<string | null>(null);
+  const [focusedSubId, setFocusedSubId] = createSignal<string | null>(null);
+
+  const activeSubItems = () => {
+    const p = payload();
+    const id = activeSubId();
+    if (!p || !id) return null;
+    return p.items.find((i) => i.id === id)?.submenu ?? null;
+  };
 
   createEffect(() => {
     const p = payload();
@@ -111,6 +129,7 @@ export const ContextMenuApp: Component = () => {
       setPayload(next);
       setActiveSubId(null);
       setFocusedId(null);
+      setFocusedSubId(null);
     });
 
     const onKey = (e: KeyboardEvent) => {
@@ -118,7 +137,37 @@ export const ContextMenuApp: Component = () => {
       if (!p) return;
       if (e.key === 'Escape') {
         e.preventDefault();
-        api.dismiss();
+        if (activeSubId()) {
+          setActiveSubId(null);
+          setFocusedSubId(null);
+        } else {
+          api.dismiss();
+        }
+        return;
+      }
+
+      // Keyboard navigation inside active submenu when open
+      const subItems = activeSubItems();
+      if (subItems && focusedSubId() !== null) {
+        const subClickable = subItems.filter((i) => i.type !== 'separator' && i.type !== 'header' && !i.disabled);
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          setActiveSubId(null);
+          setFocusedSubId(null);
+          return;
+        }
+        if (!subClickable.length) return;
+        const sIdx = subClickable.findIndex((i) => i.id === focusedSubId());
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          setFocusedSubId(subClickable[(sIdx + 1) % subClickable.length].id);
+        } else if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          setFocusedSubId(subClickable[(sIdx - 1 + subClickable.length) % subClickable.length].id);
+        } else if (e.key === 'Enter' && sIdx >= 0) {
+          e.preventDefault();
+          api.select(subClickable[sIdx].id);
+        }
         return;
       }
 
@@ -134,19 +183,20 @@ export const ContextMenuApp: Component = () => {
         e.preventDefault();
         const prev = clickable[(idx - 1 + clickable.length) % clickable.length];
         setFocusedId(prev.id);
-      } else if (e.key === 'Enter' && idx >= 0) {
-        e.preventDefault();
+      } else if ((e.key === 'Enter' || e.key === 'ArrowRight') && idx >= 0) {
         const item = clickable[idx];
         if (item.submenu?.length) {
+          e.preventDefault();
           setActiveSubId(item.id);
-        } else {
+          const firstSub = item.submenu.find((s) => s.type !== 'separator' && s.type !== 'header' && !s.disabled);
+          setFocusedSubId(firstSub?.id ?? null);
+        } else if (e.key === 'Enter') {
+          e.preventDefault();
           api.select(item.id);
         }
-      } else if (e.key === 'ArrowRight' && idx >= 0) {
-        const item = clickable[idx];
-        if (item.submenu?.length) setActiveSubId(item.id);
       } else if (e.key === 'ArrowLeft') {
         setActiveSubId(null);
+        setFocusedSubId(null);
       }
     };
 
@@ -157,13 +207,6 @@ export const ContextMenuApp: Component = () => {
     });
   });
 
-  const activeSubItems = () => {
-    const p = payload();
-    const id = activeSubId();
-    if (!p || !id) return null;
-    return p.items.find((i) => i.id === id)?.submenu ?? null;
-  };
-
   const renderMenuRow = (item: ContextMenuItemDescriptor, isSub: boolean) => {
     if (item.type === 'separator') return <div class="ctx-sep" />;
     if (item.type === 'header') return <div class="ctx-header">{item.label}</div>;
@@ -173,20 +216,26 @@ export const ContextMenuApp: Component = () => {
         class="ctx-item"
         classList={{
           danger: Boolean(item.danger),
-          focused: focusedId() === item.id || activeSubId() === item.id,
+          focused: isSub
+            ? focusedSubId() === item.id
+            : focusedId() === item.id || activeSubId() === item.id,
         }}
         disabled={Boolean(item.disabled)}
         onMouseEnter={(e) => {
+          if (isSub) {
+            setFocusedSubId(item.id);
+            return;
+          }
           setFocusedId(item.id);
-          if (!isSub) {
-            if (item.submenu && item.submenu.length > 0) {
-              setActiveSubId(item.id);
-              const rect = e.currentTarget.getBoundingClientRect();
-              const p = payload();
-              setSubTopOffset(Math.max(12, Math.min(window.innerHeight - 240, rect.top - (p?.anchorY ?? 0))));
-            } else {
-              setActiveSubId(null);
-            }
+          setFocusedSubId(null);
+          if (item.submenu && item.submenu.length > 0) {
+            setActiveSubId(item.id);
+            const rect = e.currentTarget.getBoundingClientRect();
+            const subH = estimateSubHeight(item.submenu);
+            const maxTop = Math.max(8, window.innerHeight - subH - 10);
+            setSubTop(Math.max(8, Math.min(maxTop, Math.round(rect.top) - 4)));
+          } else {
+            setActiveSubId(null);
           }
         }}
         onClick={(e) => {
@@ -245,7 +294,7 @@ export const ContextMenuApp: Component = () => {
                   class="ctx-panel sub"
                   style={{
                     left: `${p().submenuSide === 'left' ? p().anchorX - 242 : p().anchorX + 290}px`,
-                    top: `${Math.max(10, p().anchorY + subTopOffset())}px`,
+                    top: `${subTop()}px`,
                   }}
                 >
                   <For each={subItems()}>{(sub) => renderMenuRow(sub, true)}</For>

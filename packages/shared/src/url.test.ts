@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { extractHostname, formatDisplayUrl, resolveOmniboxInput } from './url';
+import {
+  buildSearchUrl,
+  extractHostname,
+  formatDisplayUrl,
+  normalizeUserUrl,
+  resolveOmniboxInput,
+} from './url';
 
 describe('resolveOmniboxInput', () => {
   it('resolves bare domains to https URLs', () => {
@@ -24,13 +30,17 @@ describe('resolveOmniboxInput', () => {
     });
   });
 
-  it('preserves explicit schemes and internal min:// pages', () => {
+  it('preserves explicit schemes, view-source:, and internal min:// pages', () => {
     expect(resolveOmniboxInput('min://settings')).toEqual({
       url: 'min://settings',
       kind: 'url',
     });
     expect(resolveOmniboxInput('https://example.org/?q=1')).toEqual({
       url: 'https://example.org/?q=1',
+      kind: 'url',
+    });
+    expect(resolveOmniboxInput('view-source:https://example.com/page')).toEqual({
+      url: 'view-source:https://example.com/page',
       kind: 'url',
     });
   });
@@ -46,6 +56,14 @@ describe('resolveOmniboxInput', () => {
     const res = resolveOmniboxInput('thời tiết hôm nay', 'duckduckgo');
     expect(res.kind).toBe('search');
     expect(res.url).toContain('duckduckgo.com/?q=');
+  });
+
+  it('builds search URLs and normalizes user URLs safely', () => {
+    expect(buildSearchUrl('hello world', 'google')).toBe('https://www.google.com/search?q=hello%20world');
+    expect(buildSearchUrl('solidjs', 'brave')).toBe('https://search.brave.com/search?q=solidjs');
+    expect(normalizeUserUrl('linear.app')).toBe('https://linear.app/');
+    expect(normalizeUserUrl('https://github.com/solidjs')).toBe('https://github.com/solidjs');
+    expect(normalizeUserUrl('javascript:alert(1)')).toBeNull();
   });
 });
 

@@ -8,6 +8,7 @@ export const IPC = {
   WIN_MAXIMIZE_TOGGLE: 'min:win-maximize-toggle',
   WIN_CLOSE: 'min:win-close',
   WIN_DEVTOOLS_ACTIVE: 'min:win-devtools-active',
+  WIN_NEW_NORMAL: 'min:win-new-normal',
   WIN_NEW_INCOGNITO: 'min:win-new-incognito',
 
   // Tabs & Navigation
@@ -25,6 +26,7 @@ export const IPC = {
   TAB_STOP: 'min:tab-stop',
   TAB_DUPLICATE: 'min:tab-duplicate',
   TAB_REOPEN_CLOSED: 'min:tab-reopen-closed',
+  TAB_REORDER: 'min:tab-reorder',
   TAB_PRINT: 'min:tab-print',
   TAB_EXPORT_PDF: 'min:tab-export-pdf',
   TAB_ZOOM_IN: 'min:tab-zoom-in',
@@ -33,6 +35,7 @@ export const IPC = {
 
   // Tab Groups
   TAB_GROUP_CREATE: 'min:tab-group-create',
+  TAB_GROUP_UPDATE: 'min:tab-group-update',
   TAB_GROUP_TOGGLE_COLLAPSE: 'min:tab-group-toggle-collapse',
   TAB_GROUP_DELETE: 'min:tab-group-delete',
   TAB_SET_GROUP: 'min:tab-set-group',
@@ -42,17 +45,20 @@ export const IPC = {
   SPLIT_SET_RATIO: 'min:split-set-ratio',
   SPLIT_SWAP: 'min:split-swap',
   WEBPANEL_TOGGLE: 'min:webpanel-toggle',
+  WEBPANEL_ADD: 'min:webpanel-add',
   PEEK_OPEN: 'min:peek-open',
   PEEK_CLOSE: 'min:peek-close',
   PEEK_PROMOTE_TO_TAB: 'min:peek-promote-to-tab',
   PEEK_BACK: 'min:peek-back',
   PEEK_RELOAD: 'min:peek-reload',
 
-  // Phase 3 Productivity & Media
+  // Productivity & Media
   READER_TOGGLE: 'min:reader-toggle',
+  READER_STATE_CHANGED: 'min:reader-state-changed',
   DARK_MODE_TOGGLE: 'min:dark-mode-toggle',
   PIP_TOGGLE: 'min:pip-toggle',
   MEDIA_PLAY_PAUSE: 'min:media-play-pause',
+  MEDIA_DISMISS: 'min:media-dismiss',
   SCREENSHOT_CAPTURE: 'min:screenshot-capture',
   SCREENSHOT_GET_LATEST: 'min:screenshot-get-latest',
   SCREENSHOT_COPY_IMAGE: 'min:screenshot-copy-image',
@@ -60,38 +66,33 @@ export const IPC = {
   PICKER_START: 'min:picker-start',
   PICKER_SAVE_SELECTOR: 'min:picker-save-selector',
   PICKER_DELETE_SELECTOR: 'min:picker-delete-selector',
-  PICKER_LIST_SELECTORS: 'min:picker-list-selectors',
 
-  // Phase 4: Encrypted Password Vault & Autofill
+  // Encrypted Password Vault & Autofill
+  VAULT_STATUS: 'min:vault-status',
   VAULT_LIST: 'min:vault-list',
   VAULT_CREATE: 'min:vault-create',
+  VAULT_UPDATE: 'min:vault-update',
   VAULT_REVEAL_PASSWORD: 'min:vault-reveal-password',
   VAULT_DELETE: 'min:vault-delete',
   VAULT_GENERATE_PASSWORD: 'min:vault-generate-password',
   VAULT_IMPORT_CHROME_CSV: 'min:vault-import-chrome-csv',
+  VAULT_EXPORT: 'min:vault-export',
   VAULT_MATCH_ORIGIN: 'min:vault-match-origin',
   VAULT_AUTOFILL_REQUEST: 'min:vault-autofill-request',
   VAULT_CAPTURE_SUBMIT: 'min:vault-capture-submit',
   VAULT_RESPOND_SAVE_PROMPT: 'min:vault-respond-save-prompt',
 
-  // Phase 4: E2EE Sync (Local Cloud Folder / WebDAV)
+  // E2EE Sync (Local Cloud Folder / WebDAV)
   SYNC_GET_CONFIG: 'min:sync-get-config',
   SYNC_UPDATE_CONFIG: 'min:sync-update-config',
   SYNC_PICK_FOLDER: 'min:sync-pick-folder',
+  SYNC_TEST_WEBDAV: 'min:sync-test-webdav',
   SYNC_RUN_NOW: 'min:sync-run-now',
 
   // Workspaces
   WORKSPACE_SWITCH: 'min:workspace-switch',
   WORKSPACE_CREATE: 'min:workspace-create',
   WORKSPACE_RENAME: 'min:workspace-rename',
-  WORKSPACE_DELETE: 'min:workspace-delete',
-
-  // Tab Group Updates & Bulk Tab Ops
-  TAB_GROUP_UPDATE: 'min:tab-group-update',
-  TAB_MOVE_WORKSPACE: 'min:tab-move-workspace',
-  TAB_CLOSE_OTHERS: 'min:tab-close-others',
-  TAB_CLOSE_BELOW: 'min:tab-close-below',
-  SPEED_DIAL_UPDATE: 'min:speed-dial-update',
 
   // Custom Mica Context Menu
   CONTEXT_MENU_SHOW_CHROME: 'min:context-menu-show-chrome',
@@ -117,14 +118,22 @@ export const IPC = {
   SHIELD_UPDATE_FILTERS: 'min:shield-update-filters',
   SHIELD_GET_COSMETICS: 'min:shield-get-cosmetics',
   SHIELD_GET_HIDDEN_SELECTORS: 'min:shield-get-hidden-selectors',
+  PRIVACY_CLEAR_DATA: 'min:privacy-clear-data',
+  SITE_RULES_LIST: 'min:site-rules-list',
+  SITE_RULES_REMOVE_SHIELD: 'min:site-rules-remove-shield',
+  SITE_RULES_RESET_ZOOM: 'min:site-rules-reset-zoom',
+  SITE_RULES_REMOVE_DARK: 'min:site-rules-remove-dark',
 
   // Downloads
   DOWNLOAD_LIST: 'min:download-list',
   DOWNLOAD_PAUSE: 'min:download-pause',
   DOWNLOAD_RESUME: 'min:download-resume',
   DOWNLOAD_CANCEL: 'min:download-cancel',
+  DOWNLOAD_RETRY: 'min:download-retry',
   DOWNLOAD_OPEN_FILE: 'min:download-open-file',
   DOWNLOAD_SHOW_IN_FOLDER: 'min:download-show-in-folder',
+  DOWNLOAD_OPEN_FOLDER: 'min:download-open-folder',
+  DOWNLOAD_PICK_DIR: 'min:download-pick-dir',
   DOWNLOAD_REMOVE: 'min:download-remove',
   DOWNLOAD_CLEAR_COMPLETED: 'min:download-clear-completed',
 
@@ -132,15 +141,31 @@ export const IPC = {
   BOOKMARK_LIST: 'min:bookmark-list',
   BOOKMARK_TOGGLE: 'min:bookmark-toggle',
   BOOKMARK_CREATE: 'min:bookmark-create',
+  BOOKMARK_UPDATE: 'min:bookmark-update',
+  BOOKMARK_RENAME_FOLDER: 'min:bookmark-rename-folder',
   BOOKMARK_DELETE: 'min:bookmark-delete',
+  BOOKMARK_EXPORT: 'min:bookmark-export',
+  BOOKMARK_IMPORT_FILE: 'min:bookmark-import-file',
 
   // Extensions
   EXTENSION_LIST: 'min:extension-list',
   EXTENSION_INSTALL_UNPACKED: 'min:extension-install-unpacked',
   EXTENSION_INSTALL_CRX: 'min:extension-install-crx',
   EXTENSION_TOGGLE: 'min:extension-toggle',
+  EXTENSION_UPDATE_FLAGS: 'min:extension-update-flags',
+  EXTENSION_RELOAD: 'min:extension-reload',
   EXTENSION_REMOVE: 'min:extension-remove',
   EXTENSION_OPEN_POPUP: 'min:extension-open-popup',
+  EXTENSION_OPEN_OPTIONS: 'min:extension-open-options',
+  EXTENSION_OPEN_FOLDER: 'min:extension-open-folder',
+
+  // Notes (SQLite-backed multi-note store)
+  NOTES_LIST: 'min:notes-list',
+  NOTES_CREATE: 'min:notes-create',
+  NOTES_UPDATE: 'min:notes-update',
+  NOTES_DELETE: 'min:notes-delete',
+  NOTES_EXPORT: 'min:notes-export',
+  NOTES_MIGRATE_LEGACY: 'min:notes-migrate-legacy',
 
   // Site Permissions
   PERMISSION_RESPOND: 'min:permission-respond',
@@ -153,10 +178,15 @@ export const IPC = {
 
   // Settings & Data
   SETTINGS_UPDATE: 'min:settings-update',
+  SETTINGS_RESET: 'min:settings-reset',
   SPEED_DIAL_LIST: 'min:speed-dial-list',
   SPEED_DIAL_ADD: 'min:speed-dial-add',
+  SPEED_DIAL_UPDATE: 'min:speed-dial-update',
   SPEED_DIAL_REMOVE: 'min:speed-dial-remove',
+  SPEED_DIAL_REORDER: 'min:speed-dial-reorder',
   HISTORY_QUERY: 'min:history-query',
+  HISTORY_DELETE: 'min:history-delete',
+  HISTORY_CLEAR_RANGE: 'min:history-clear-range',
   HISTORY_CLEAR: 'min:history-clear',
 
   // Content script signals

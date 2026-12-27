@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from 'electron';
 import {
@@ -14,12 +14,13 @@ import {
   FILTER_LIST_SOURCES,
   YOUTUBE_SHIELD_SCRIPT,
 } from './FilterLists';
+import { compileFilterRulesOffThread } from './ShieldCompilerWorker';
 
 interface NativeNetworkOutcome {
   matched: boolean;
   important: boolean;
   redirect?: string | null;
-  filter?: string | null;
+  rewrittenUrl?: string | null;
 }
 
 interface NativeCosmeticOutcome {
@@ -31,7 +32,7 @@ interface NativeCosmeticOutcome {
 
 interface NativeEngineInstance {
   serialize(): Buffer;
-  checkNetwork(url: string, sourceUrl: string, requestType: string): NativeNetworkOutcome;
+  checkNetwork(url: string, sourceUrl: string, requestType: string, method?: string): NativeNetworkOutcome;
   getCosmeticResources(url: string): NativeCosmeticOutcome;
   getHiddenSelectors(classes: string[], ids: string[], exceptions: string[]): string[];
 }
@@ -94,6 +95,49 @@ function jsStripTrackingUrl(rawUrl: string): string | null {
   }
 }
 
+/**
+ * Checks whether a hostname is a local / private-network address that should not
+ * be auto-upgraded by HTTPS-Only mode.
+ */
+export function isLocalOrLanHost(host: string): boolean {
+  const lower = host.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    lower === 'localhost' ||
+    lower === '127.0.0.1' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.localhost') ||
+    lower.endsWith('.lan') ||
+    lower.startsWith('192.168.') ||
+    lower.startsWith('10.') ||
+    lower.startsWith('169.254.')
+  ) {
+    return true;
+  }
+  const m172 = /^172\.(\d{1,3})\./.exec(lower);
+  if (m172) {
+    const second = Number(m172[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
+/**
+ * Isolates each custom cosmetic selector into its own CSS rule block and drops
+ * selectors containing CSS block-escape characters (`{`, `}`, `;`, `@`, `\n`) so one
+ * invalid rule cannot break all other custom rules on the site.
+ */
+export function buildIsolatedCustomCss(selectors: string[]): string {
+  const rules: string[] = [];
+  for (const raw of selectors) {
+    const clean = raw.trim();
+    if (!clean || clean.length > 300) continue;
+    if (/[{};\r\n]/.test(clean) || clean.startsWith('@')) continue;
+    rules.push(`${clean} { display: none !important; }`);
+  }
+  return rules.join('\n');
+}
+
 export class ShieldManager {
   private readonly cacheDir: string;
   private readonly snapshotPath: string;
@@ -103,6 +147,7 @@ export class ShieldManager {
   private readonly onStatsChanged: () => void;
 
   private nativeMod: NativeAdblockModule | null = null;
+  private nativeModulePath: string | null = null;
   private engine: NativeEngineInstance | null = null;
   private fallbackBlockedHosts: string[] = [];
 
@@ -110,6 +155,10 @@ export class ShieldManager {
   private webContentsToTabDomain = new Map<number, { tabId: string; domain: string }>();
   private perTabBlocked = new Map<string, number>();
   private perTabRecent = new Map<string, BlockedItemRecord[]>();
+
+  // Tracks domains recently auto-upgraded to HTTPS & domains that fell back to HTTP
+  private recentHttpsUpgrades = new Map<string, number>();
+  private httpFallbackHosts = new Set<string>();
 
   private totalBlocked = 0;
   private sessionBlocked = 0;
@@ -119,6 +168,7 @@ export class ShieldManager {
   private activeLists: string[] = ['Baseline (EasyList + ABPVN)'];
   private isUpdating = false;
   private saveCounterTimer: NodeJS.Timeout | null = null;
+  private refreshTimer: NodeJS.Timeout | null = null;
 
   constructor(
     dataDir: string,
@@ -143,19 +193,21 @@ export class ShieldManager {
     this.loadFallbackHosts();
 
     try {
-      // In packaged Windows builds, load directly from resources/adblock-native (zero ASAR symlink issues)
       const packagedPath =
         process.resourcesPath ? join(process.resourcesPath, 'adblock-native', 'index.js') : '';
       if (packagedPath && existsSync(packagedPath)) {
+        this.nativeModulePath = packagedPath;
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         this.nativeMod = require(packagedPath) as NativeAdblockModule;
       } else {
+        this.nativeModulePath = require.resolve('@minbrowser/adblock-native');
         // eslint-disable-next-line @typescript-eslint/no-var-requires
         this.nativeMod = require('@minbrowser/adblock-native') as NativeAdblockModule;
       }
     } catch (err) {
       console.warn('[Shield] Native Rust addon unavailable, using JS fallback:', err);
       this.nativeMod = null;
+      this.nativeModulePath = null;
       this.engineLoadMs = Math.round(performance.now() - start);
       return;
     }
@@ -199,10 +251,21 @@ export class ShieldManager {
     const oneDayMs = 24 * 60 * 60 * 1000;
     const isStale = !this.listsUpdatedAt || Date.now() - this.listsUpdatedAt > oneDayMs;
     if (isStale) {
-      setTimeout(() => {
+      if (this.refreshTimer) clearTimeout(this.refreshTimer);
+      this.refreshTimer = setTimeout(() => {
+        this.refreshTimer = null;
         void this.updateFilterLists();
       }, 4000);
     }
+  }
+
+  /**
+   * Called when user toggles `shieldBlockCookies` or `shieldYoutubeScriptlets`
+   * so compiled community filter lists stay aligned with settings.
+   */
+  public onFilterSettingsChanged(): void {
+    if (!this.nativeMod) return;
+    void this.updateFilterLists();
   }
 
   public async updateFilterLists(): Promise<{ updated: boolean; ruleCount: number }> {
@@ -252,17 +315,34 @@ export class ShieldManager {
 
       if (fetchedNames.length > 1) {
         const t0 = performance.now();
-        const compiled = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
-        const serialized = compiled.serialize();
-        writeFileSync(this.snapshotPath, serialized);
+        let serialized: Buffer;
+        if (this.nativeModulePath) {
+          try {
+            serialized = await compileFilterRulesOffThread(this.nativeModulePath, collectedRules);
+          } catch (workerErr) {
+            console.warn('[Shield] Worker compile fallback to main thread:', workerErr);
+            const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
+            serialized = fallbackEngine.serialize();
+          }
+        } else {
+          const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
+          serialized = fallbackEngine.serialize();
+        }
+
+        const compiled = this.nativeMod.MinAdblockEngine.fromSerialized(serialized);
+        const tmpSnap = `${this.snapshotPath}.tmp`;
+        writeFileSync(tmpSnap, serialized);
+        renameSync(tmpSnap, this.snapshotPath);
+
         this.engine = compiled;
         this.ruleCount = collectedRules.length;
         this.listsUpdatedAt = Date.now();
         this.activeLists = fetchedNames;
         this.engineLoadMs = Math.round(performance.now() - t0);
 
+        const tmpMeta = `${this.metaPath}.tmp`;
         writeFileSync(
-          this.metaPath,
+          tmpMeta,
           JSON.stringify(
             {
               ruleCount: this.ruleCount,
@@ -274,6 +354,7 @@ export class ShieldManager {
           ),
           'utf-8',
         );
+        renameSync(tmpMeta, this.metaPath);
         this.onStatsChanged();
         return { updated: true, ruleCount: this.ruleCount };
       }
@@ -321,6 +402,22 @@ export class ShieldManager {
     return next;
   }
 
+  /**
+   * Called by TabManager when a main-frame HTTPS navigation fails with a TLS or
+   * connection-refused error shortly after an automatic HTTPS-Only upgrade.
+   * Returns the HTTP fallback URL if this host should downgrade cleanly.
+   */
+  public tryHttpsUpgradeFallback(failedUrl: string): string | null {
+    if (!failedUrl.startsWith('https://')) return null;
+    const host = extractHostname(failedUrl).toLowerCase();
+    const upgradedAt = this.recentHttpsUpgrades.get(host);
+    if (!upgradedAt || Date.now() - upgradedAt > 20_000) return null;
+
+    this.recentHttpsUpgrades.delete(host);
+    this.httpFallbackHosts.add(host);
+    return `http://${failedUrl.slice('https://'.length)}`;
+  }
+
   public getTabBlockedCount(tabId: string): number {
     return this.perTabBlocked.get(tabId) ?? 0;
   }
@@ -349,6 +446,16 @@ export class ShieldManager {
       return this.nativeMod.stripTrackingUrl(rawUrl) ?? null;
     }
     return jsStripTrackingUrl(rawUrl);
+  }
+
+  public shouldUpgradeToHttps(rawUrl: string): string | null {
+    if (!rawUrl.startsWith('http://')) return null;
+    const host = extractHostname(rawUrl).toLowerCase();
+    if (!host || isLocalOrLanHost(host) || this.httpFallbackHosts.has(host)) {
+      return null;
+    }
+    this.recentHttpsUpgrades.set(host, Date.now());
+    return `https://${rawUrl.slice('http://'.length)}`;
   }
 
   public attachToSession(ses: Session): void {
@@ -387,9 +494,9 @@ export class ShieldManager {
         }
 
         if (settings.shieldHttpsOnly && nextUrl.startsWith('http://')) {
-          const host = extractHostname(nextUrl);
-          if (host !== 'localhost' && host !== '127.0.0.1' && !host.startsWith('192.168.') && !host.startsWith('10.')) {
-            nextUrl = `https://${nextUrl.slice('http://'.length)}`;
+          const upgraded = this.shouldUpgradeToHttps(nextUrl);
+          if (upgraded) {
+            nextUrl = upgraded;
             redirected = true;
           }
         }
@@ -399,7 +506,6 @@ export class ShieldManager {
           return;
         }
 
-        // Never cancel top-level navigation unless explicit malware rule (not typical ad rules)
         callback({ cancel: false });
         return;
       }
@@ -407,9 +513,14 @@ export class ShieldManager {
       // 2. Subresource Ad & Tracker matching in native Rust (<0.2ms)
       const mappedType = RESOURCE_TYPE_MAP[details.resourceType] ?? 'other';
       const sourceUrl = details.referrer || (wcInfo ? `https://${wcInfo.domain}/` : details.url);
+      const method = (details.method || 'get').toLowerCase();
 
-      const blocked = this.checkSubresource(details.url, sourceUrl, mappedType);
-      if (blocked) {
+      const decision = this.evaluateSubresource(details.url, sourceUrl, mappedType, method);
+      if (decision.rewrittenUrl && decision.rewrittenUrl !== details.url) {
+        callback({ redirectURL: decision.rewrittenUrl });
+        return;
+      }
+      if (decision.blocked) {
         this.recordBlocked(wcInfo?.tabId ?? null, details.url, mappedType);
         callback({ cancel: true });
         return;
@@ -419,15 +530,23 @@ export class ShieldManager {
     });
   }
 
-  private checkSubresource(url: string, sourceUrl: string, resourceType: string): boolean {
+  public evaluateSubresource(
+    url: string,
+    sourceUrl: string,
+    resourceType: string,
+    method = 'get',
+  ): { blocked: boolean; rewrittenUrl?: string } {
     if (this.engine) {
-      const outcome = this.engine.checkNetwork(url, sourceUrl, resourceType);
-      return outcome.matched;
+      const outcome = this.engine.checkNetwork(url, sourceUrl, resourceType, method);
+      if (outcome.rewrittenUrl) {
+        return { blocked: false, rewrittenUrl: outcome.rewrittenUrl };
+      }
+      return { blocked: outcome.matched };
     }
 
-    // Minimal host match fallback when native addon is absent
     const targetHost = extractHostname(url).toLowerCase();
-    return this.fallbackBlockedHosts.some((h) => targetHost === h || targetHost.endsWith(`.${h}`));
+    const blocked = this.fallbackBlockedHosts.some((h) => targetHost === h || targetHost.endsWith(`.${h}`));
+    return { blocked };
   }
 
   private recordBlocked(tabId: string | null, url: string, resourceType: string): void {
@@ -456,20 +575,23 @@ export class ShieldManager {
     }
   }
 
+  /**
+   * Returns CSS cosmetics & generic hide metadata for preload injection.
+   * Note: scriptlets are NOT returned to preload DOM `<script>` injection (which fails
+   * under Trusted Types / CSP); they are injected directly from Main via `getScriptletForUrl()`.
+   */
   public getCosmeticPayload(url: string): {
     css: string;
-    script: string;
     exceptions: string[];
     generichide: boolean;
   } {
     const settings = this.getSettings();
     const domain = extractHostname(url);
     if (!this.isEnabledForDomain(domain)) {
-      return { css: '', script: '', exceptions: [], generichide: true };
+      return { css: '', exceptions: [], generichide: true };
     }
 
     const cssParts: string[] = [];
-    const scriptParts: string[] = [];
     let exceptions: string[] = [];
     let generichide = false;
 
@@ -477,9 +599,6 @@ export class ShieldManager {
       const res = this.engine.getCosmeticResources(url);
       if (res.hideSelectors.length > 0) {
         cssParts.push(`${res.hideSelectors.join(', ')} { display: none !important; }`);
-      }
-      if (res.injectedScript) {
-        scriptParts.push(res.injectedScript);
       }
       exceptions = res.exceptions;
       generichide = res.generichide;
@@ -491,19 +610,39 @@ export class ShieldManager {
 
     const customRules = this.db.listCustomCosmeticRules(domain);
     if (customRules.length > 0) {
-      cssParts.push(`${customRules.map((r) => r.selector).join(', ')} { display: none !important; }`);
-    }
-
-    if (settings.shieldYoutubeScriptlets && (domain === 'youtube.com' || domain.endsWith('.youtube.com'))) {
-      scriptParts.push(YOUTUBE_SHIELD_SCRIPT);
+      const isolatedCss = buildIsolatedCustomCss(customRules.map((r) => r.selector));
+      if (isolatedCss) cssParts.push(isolatedCss);
     }
 
     return {
       css: cssParts.join('\n'),
-      script: scriptParts.join('\n'),
       exceptions,
       generichide,
     };
+  }
+
+  /**
+   * Returns page scriptlets (engine scriptlets + YouTube Shield) to be executed
+   * directly in the page's main world via `webContents.executeJavaScript(..., true)`.
+   */
+  public getScriptletForUrl(url: string): string {
+    const settings = this.getSettings();
+    const domain = extractHostname(url);
+    if (!this.isEnabledForDomain(domain)) return '';
+
+    const parts: string[] = [];
+    if (this.engine) {
+      const res = this.engine.getCosmeticResources(url);
+      if (res.injectedScript?.trim()) {
+        parts.push(res.injectedScript);
+      }
+    }
+
+    if (settings.shieldYoutubeScriptlets && (domain === 'youtube.com' || domain.endsWith('.youtube.com'))) {
+      parts.push(YOUTUBE_SHIELD_SCRIPT);
+    }
+
+    return parts.join('\n');
   }
 
   public getGenericHiddenSelectors(classes: string[], ids: string[], exceptions: string[]): string[] {
@@ -512,6 +651,10 @@ export class ShieldManager {
   }
 
   public dispose(): void {
+    if (this.refreshTimer) {
+      clearTimeout(this.refreshTimer);
+      this.refreshTimer = null;
+    }
     if (this.saveCounterTimer) {
       clearTimeout(this.saveCounterTimer);
       this.saveCounterTimer = null;

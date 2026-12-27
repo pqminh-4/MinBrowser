@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DetectedBrowserProfile, ImportResult } from '@minbrowser/shared';
@@ -13,6 +13,12 @@ interface ChromiumBookmarkNode {
 
 interface ChromiumBookmarksFile {
   roots?: Record<string, ChromiumBookmarkNode>;
+}
+
+interface ChromiumLocalState {
+  profile?: {
+    info_cache?: Record<string, { name?: string; gaia_name?: string }>;
+  };
 }
 
 /**
@@ -54,7 +60,7 @@ export function parseChromiumBookmarksJson(
   for (const [rootKey, rootNode] of Object.entries(roots)) {
     const label =
       rootKey === 'bookmark_bar'
-        ? 'Thanh dấu trang'
+        ? 'Bookmarks Bar'
         : rootKey === 'other'
           ? 'Bookmarks'
           : rootNode?.name || 'Imported';
@@ -64,48 +70,91 @@ export function parseChromiumBookmarksJson(
   return out;
 }
 
+/**
+ * Scans a Chromium `User Data` directory for `Default` and all `Profile *` directories,
+ * reading friendly profile display names from `Local State` when present.
+ */
+export function scanChromiumUserDataDir(
+  browser: 'chrome' | 'edge' | 'brave',
+  label: string,
+  userDataDir: string,
+): DetectedBrowserProfile[] {
+  if (!existsSync(userDataDir)) return [];
+
+  let infoCache: Record<string, { name?: string; gaia_name?: string }> = {};
+  const localStatePath = join(userDataDir, 'Local State');
+  if (existsSync(localStatePath)) {
+    try {
+      const state = JSON.parse(readFileSync(localStatePath, 'utf-8')) as ChromiumLocalState;
+      infoCache = state.profile?.info_cache ?? {};
+    } catch {
+      // Ignore malformed Local State
+    }
+  }
+
+  let dirNames: string[] = [];
+  try {
+    dirNames = readdirSync(userDataDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && (d.name === 'Default' || /^Profile \d+$/i.test(d.name)))
+      .map((d) => d.name)
+      .sort((a, b) => (a === 'Default' ? -1 : b === 'Default' ? 1 : a.localeCompare(b, undefined, { numeric: true })));
+  } catch {
+    return [];
+  }
+
+  const results: DetectedBrowserProfile[] = [];
+  for (const dirName of dirNames) {
+    const profilePath = join(userDataDir, dirName);
+    const hasBookmarks = existsSync(join(profilePath, 'Bookmarks'));
+    const hasHistory = existsSync(join(profilePath, 'History'));
+    if (!hasBookmarks && !hasHistory) continue;
+
+    const friendly = infoCache[dirName]?.name || infoCache[dirName]?.gaia_name || dirName;
+    results.push({
+      id: `${browser}:${dirName}`,
+      browser,
+      label: dirName === 'Default' && friendly === 'Default' ? label : `${label} (${friendly})`,
+      profileName: friendly,
+      profilePath,
+      hasBookmarks,
+      hasHistory,
+    });
+  }
+
+  return results;
+}
+
 export function detectChromiumProfiles(): DetectedBrowserProfile[] {
   const localAppData = process.env.LOCALAPPDATA;
   if (!localAppData) return [];
 
-  const candidates: Array<{
-    browser: 'chrome' | 'edge' | 'brave';
-    label: string;
-    profilePath: string;
-  }> = [
-    {
-      browser: 'chrome',
-      label: 'Google Chrome',
-      profilePath: join(localAppData, 'Google', 'Chrome', 'User Data', 'Default'),
-    },
-    {
-      browser: 'edge',
-      label: 'Microsoft Edge',
-      profilePath: join(localAppData, 'Microsoft', 'Edge', 'User Data', 'Default'),
-    },
+  const roots: Array<{ browser: 'chrome' | 'edge' | 'brave'; label: string; userDataDir: string }> = [
+    { browser: 'chrome', label: 'Google Chrome', userDataDir: join(localAppData, 'Google', 'Chrome', 'User Data') },
+    { browser: 'edge', label: 'Microsoft Edge', userDataDir: join(localAppData, 'Microsoft', 'Edge', 'User Data') },
     {
       browser: 'brave',
       label: 'Brave Browser',
-      profilePath: join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data', 'Default'),
+      userDataDir: join(localAppData, 'BraveSoftware', 'Brave-Browser', 'User Data'),
     },
   ];
 
-  return candidates
-    .map((c) => {
-      const hasBookmarks = existsSync(join(c.profilePath, 'Bookmarks'));
-      const hasHistory = existsSync(join(c.profilePath, 'History'));
-      return { ...c, hasBookmarks, hasHistory };
-    })
-    .filter((c) => c.hasBookmarks || c.hasHistory);
+  return roots.flatMap((r) => scanChromiumUserDataDir(r.browser, r.label, r.userDataDir));
 }
 
 export function runChromiumImport(
   db: MinDatabase,
-  browser: 'chrome' | 'edge' | 'brave',
+  browserOrProfileId: string,
+  explicitProfiles?: DetectedBrowserProfile[],
 ): ImportResult {
-  const detected = detectChromiumProfiles().find((p) => p.browser === browser);
+  const profiles = explicitProfiles ?? detectChromiumProfiles();
+  const detected =
+    profiles.find((p) => p.id === browserOrProfileId) ??
+    profiles.find((p) => p.browser === browserOrProfileId);
+
   if (!detected) {
-    return { browser, bookmarksImported: 0, historyImported: 0 };
+    const fallbackBrowser =
+      browserOrProfileId === 'edge' || browserOrProfileId === 'brave' ? browserOrProfileId : 'chrome';
+    return { browser: fallbackBrowser, bookmarksImported: 0, historyImported: 0 };
   }
 
   let bookmarksImported = 0;
@@ -118,16 +167,28 @@ export function runChromiumImport(
       const items = parseChromiumBookmarksJson(readFileSync(bmPath, 'utf-8'));
       bookmarksImported = db.bulkImportBookmarks(items);
     } catch (err) {
-      console.warn(`[Importer] Bookmarks import warning for ${browser}:`, err);
+      console.warn(`[Importer] Bookmarks import warning for ${detected.id}:`, err);
     }
   }
 
-  // 2. Import History SQLite safely via temp snapshot copy (works even while Chrome/Edge is open)
+  // 2. Import History SQLite safely via temp snapshot copy INCLUDING -wal/-shm sidecars
   const histPath = join(detected.profilePath, 'History');
   if (existsSync(histPath)) {
-    const tempCopy = join(tmpdir(), `min-import-hist-${browser}-${Date.now()}.db`);
+    const tempDir = mkdtempSync(join(tmpdir(), `min-import-${detected.browser}-`));
+    const tempCopy = join(tempDir, 'History');
     try {
       copyFileSync(histPath, tempCopy);
+      for (const suffix of ['-wal', '-shm']) {
+        const sidecar = `${histPath}${suffix}`;
+        if (existsSync(sidecar)) {
+          try {
+            copyFileSync(sidecar, `${tempCopy}${suffix}`);
+          } catch {
+            // Best-effort WAL copy
+          }
+        }
+      }
+
       // eslint-disable-next-line @typescript-eslint/no-var-requires
       const sqlite = require('node:sqlite') as {
         DatabaseSync: new (path: string, opts?: { readOnly?: boolean }) => {
@@ -143,7 +204,7 @@ export function runChromiumImport(
              FROM urls
              WHERE url LIKE 'http%'
              ORDER BY last_visit_time DESC
-             LIMIT 1500`,
+             LIMIT 2000`,
           )
           .all();
 
@@ -158,15 +219,20 @@ export function runChromiumImport(
         srcDb.close();
       }
     } catch (err) {
-      console.warn(`[Importer] History import warning for ${browser}:`, err);
+      console.warn(`[Importer] History import warning for ${detected.id}:`, err);
     } finally {
       try {
-        rmSync(tempCopy, { force: true });
+        rmSync(tempDir, { recursive: true, force: true });
       } catch {
         // Ignore
       }
     }
   }
 
-  return { browser, bookmarksImported, historyImported };
+  return {
+    browser: detected.browser,
+    profileName: detected.profileName,
+    bookmarksImported,
+    historyImported,
+  };
 }

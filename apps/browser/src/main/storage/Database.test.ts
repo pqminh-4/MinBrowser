@@ -73,6 +73,11 @@ describe('MinDatabase (SQLite WAL + FTS5 + Phase 2 tables)', () => {
       iconDataUrl: null,
       popupPath: 'popup.html',
       optionsPage: null,
+      allowFileAccess: false,
+      allowInIncognito: false,
+      manifestVersion: 3,
+      permissions: ['storage'],
+      hostPermissions: ['https://example.com/*'],
       source: 'unpacked',
       installedAt: Date.now(),
     });
@@ -134,6 +139,95 @@ describe('MinDatabase (SQLite WAL + FTS5 + Phase 2 tables)', () => {
     expect(db.getVaultRowById('v-1')?.lastUsedAt).not.toBeNull();
     db.deleteVaultRow('v-1');
     expect(db.listVaultRows().length).toBe(0);
+
+    db.close();
+  });
+
+  it('supports Notes CRUD, Web Panels CRUD, Sync Tombstones, History metadata/ranges, Bookmark updates, and Site Rules', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'minbrowser-db-v2-'));
+    dirs.push(dir);
+
+    const db = new MinDatabase(dir);
+
+    // History metadata update does NOT increment visit_count
+    db.recordVisit('https://solidjs.com/docs', 'solidjs.com', null);
+    db.updateHistoryMetadata('https://solidjs.com/docs', 'SolidJS Docs', 'https://solidjs.com/favicon.ico');
+    const hist = db.queryHistory('SolidJS');
+    expect(hist.length).toBe(1);
+    expect(hist[0].visitCount).toBe(1);
+    expect(hist[0].title).toBe('SolidJS Docs');
+    expect(hist[0].favicon).toBe('https://solidjs.com/favicon.ico');
+
+    // History delete single entry & range clear
+    db.deleteHistoryEntry(hist[0].id);
+    expect(db.queryHistory('SolidJS').length).toBe(0);
+    db.recordVisit('https://recent.example', 'Recent', null);
+    db.clearHistorySince(Date.now() - 60_000);
+    expect(db.queryHistory('', 50).length).toBe(0);
+
+    // Bookmarks create/update/folder-rename/dedupe
+    const bm1 = db.createBookmark({ title: 'MDN', url: 'https://developer.mozilla.org', folder: 'Dev' });
+    expect(bm1.existed).toBe(false);
+    const bm1Dup = db.createBookmark({ title: 'MDN Dup', url: 'https://developer.mozilla.org', folder: 'Dev' });
+    expect(bm1Dup.existed).toBe(true);
+    const updatedBm = db.updateBookmark(bm1.entry.id, { title: 'MDN Web Docs', folder: 'Docs' });
+    expect(updatedBm?.title).toBe('MDN Web Docs');
+    expect(updatedBm?.folder).toBe('Docs');
+    db.renameBookmarkFolder('Docs', 'Reference');
+    expect(db.getBookmarks().find((b) => b.id === bm1.entry.id)?.folder).toBe('Reference');
+
+    // Notes CRUD + tombstone recording
+    const note = db.createNote('Meeting Notes', '## Agenda\n- Ship v1');
+    expect(db.listNotes().length).toBe(1);
+    const updatedNote = db.updateNote(note.id, { title: 'Q4 Notes', content: 'Updated content' });
+    expect(updatedNote?.title).toBe('Q4 Notes');
+    expect(updatedNote?.content).toBe('Updated content');
+    db.deleteNote(note.id);
+    expect(db.listNotes().length).toBe(0);
+    expect(db.listSyncTombstones().some((t) => t.entityType === 'note' && t.entityKey === note.id)).toBe(true);
+
+    // Web Panels CRUD
+    const initialPanels = db.getWebPanels().length;
+    expect(initialPanels).toBeGreaterThan(0);
+    db.addWebPanel({ id: 'wp-test', title: 'Linear', url: 'https://linear.app', icon: 'globe', sortOrder: 99 });
+    expect(db.getWebPanels().some((p) => p.id === 'wp-test')).toBe(true);
+    db.removeWebPanel('wp-test');
+    expect(db.getWebPanels().some((p) => p.id === 'wp-test')).toBe(false);
+
+    // Speed Dial reorder
+    const dial = db.getSpeedDial();
+    const reversedIds = [...dial.map((d) => d.id)].reverse();
+    db.reorderSpeedDial(reversedIds);
+    expect(db.getSpeedDial()[0].id).toBe(reversedIds[0]);
+
+    // Site Rules overview & shield override removal
+    db.setShieldSiteOverride('news.example', false);
+    db.setSitePermission('news.example', 'notifications', 'deny');
+    db.setSiteZoom('news.example', 1.25);
+    db.setSiteDarkMode('news.example', true);
+    const overview = db.getSiteRulesOverview();
+    expect(overview.shieldOverrides.find((r) => r.domain === 'news.example')?.enabled).toBe(false);
+    expect(overview.siteZooms.find((r) => r.domain === 'news.example')?.zoomFactor).toBe(1.25);
+    expect(overview.siteDarkModes).toContain('news.example');
+    db.removeShieldSiteOverride('news.example');
+    expect(db.getShieldSiteOverride('news.example')).toBeNull();
+
+    // Stale downloads interrupted
+    db.upsertDownload({
+      id: 'dl-stale',
+      url: 'https://example.com/a.zip',
+      filename: 'a.zip',
+      savePath: 'C:\\a.zip',
+      mimeType: 'application/zip',
+      receivedBytes: 10,
+      totalBytes: 100,
+      speedBytesPerSec: 5,
+      state: 'progressing',
+      startedAt: Date.now() - 5000,
+      completedAt: null,
+    });
+    db.markStaleDownloadsInterrupted();
+    expect(db.getDownloads().find((d) => d.id === 'dl-stale')?.state).toBe('interrupted');
 
     db.close();
   });

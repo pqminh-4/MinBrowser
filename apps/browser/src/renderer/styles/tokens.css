@@ -6,6 +6,7 @@
    ========================================================================== */
 
 :root {
+  color-scheme: dark;
   --font-sans: 'Segoe UI Variable Text', 'Segoe UI Variable Display', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-display: 'Segoe UI Variable Display', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'Cascadia Code', 'JetBrains Mono', Consolas, ui-monospace, monospace;
@@ -43,6 +44,10 @@
   --status-warn: #d4a66a;
   --status-danger: #d46a6a;
   --shadow-popover: 0 22px 54px rgba(0, 0, 0, 0.46), 0 1px 0 rgba(255, 255, 255, 0.06) inset;
+}
+
+:root[data-mode='light'] {
+  color-scheme: light;
 }
 
 /* Style 4: Adaptive Native Mica — Light */

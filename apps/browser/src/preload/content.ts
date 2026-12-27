@@ -1,18 +1,19 @@
 import { Readability } from '@mozilla/readability';
 import { ipcRenderer } from 'electron';
-import { IPC } from '@minbrowser/shared';
+import { IPC, type Locale } from '@minbrowser/shared';
 
 interface CosmeticPayload {
   css: string;
-  script: string;
   exceptions: string[];
   generichide: boolean;
 }
 
 const injectedGenericSelectors = new Set<string>();
+const pickedSelectors = new Set<string>();
 let genericStyleEl: HTMLStyleElement | null = null;
 let cachedExceptions: string[] = [];
 let genericHideDisabled = true;
+let genericScanTimer: ReturnType<typeof setTimeout> | null = null;
 
 function appendStyle(id: string, css: string): void {
   if (!css.trim()) return;
@@ -27,16 +28,6 @@ function appendStyle(id: string, css: string): void {
   el.textContent = css;
 }
 
-function injectPageScript(scriptText: string): void {
-  if (!scriptText.trim()) return;
-  const target = document.head || document.documentElement;
-  if (!target) return;
-  const s = document.createElement('script');
-  s.textContent = scriptText;
-  target.appendChild(s);
-  s.remove();
-}
-
 async function applyCosmeticShield(): Promise<void> {
   const url = window.location.href;
   if (!url.startsWith('http://') && !url.startsWith('https://')) return;
@@ -47,8 +38,10 @@ async function applyCosmeticShield(): Promise<void> {
     genericHideDisabled = Boolean(payload.generichide);
 
     if (payload.css) appendStyle('min-shield-cosmetic', payload.css);
-    if (payload.script) injectPageScript(payload.script);
-    if (!genericHideDisabled) void scanGenericCosmetics();
+    if (!genericHideDisabled) {
+      void scanGenericCosmetics();
+      startGenericCosmeticsObserver();
+    }
   } catch {
     // Ignore transient navigation errors
   }
@@ -60,7 +53,7 @@ async function scanGenericCosmetics(): Promise<void> {
   const idSet = new Set<string>();
 
   const elements = document.querySelectorAll('[id], [class]');
-  const limit = Math.min(elements.length, 600);
+  const limit = Math.min(elements.length, 1500);
   for (let i = 0; i < limit; i++) {
     const el = elements[i];
     if (el.id) idSet.add(el.id);
@@ -76,8 +69,8 @@ async function scanGenericCosmetics(): Promise<void> {
   try {
     const selectors = (await ipcRenderer.invoke(
       IPC.SHIELD_GET_HIDDEN_SELECTORS,
-      [...classSet].slice(0, 400),
-      [...idSet].slice(0, 200),
+      [...classSet].slice(0, 600),
+      [...idSet].slice(0, 300),
       cachedExceptions,
     )) as string[];
 
@@ -102,45 +95,149 @@ async function scanGenericCosmetics(): Promise<void> {
   }
 }
 
+function startGenericCosmeticsObserver(): void {
+  if (!document.body) return;
+  const obs = new MutationObserver(() => {
+    if (genericScanTimer || document.hidden) return;
+    genericScanTimer = setTimeout(() => {
+      genericScanTimer = null;
+      void scanGenericCosmetics();
+    }, 900);
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+}
+
 // ============================================================================
 // Reader Mode (Official @mozilla/readability inside Isolated Closed Shadow DOM)
+// Strict Allowlist HTML Sanitizer (eliminates XSS via svg/math/src/javascript:)
 // ============================================================================
-let readerHost: HTMLDivElement | null = null;
+const ALLOWED_READER_TAGS = new Set([
+  'ARTICLE', 'SECTION', 'DIV', 'P', 'BR', 'HR',
+  'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+  'UL', 'OL', 'LI', 'DL', 'DT', 'DD',
+  'BLOCKQUOTE', 'PRE', 'CODE', 'SPAN', 'STRONG', 'B', 'EM', 'I', 'U', 'S', 'DEL', 'INS', 'MARK', 'SMALL', 'SUB', 'SUP', 'ABBR', 'TIME', 'CITE', 'Q',
+  'A', 'IMG', 'FIGURE', 'FIGCAPTION', 'PICTURE', 'SOURCE',
+  'TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'TH', 'TD', 'CAPTION',
+]);
 
-function sanitizeHtml(rawHtml: string): string {
+const ALLOWED_ATTRS_BY_TAG: Record<string, Set<string>> = {
+  A: new Set(['href', 'title']),
+  IMG: new Set(['src', 'alt', 'title', 'width', 'height']),
+  SOURCE: new Set(['srcset', 'type', 'media']),
+  TH: new Set(['colspan', 'rowspan']),
+  TD: new Set(['colspan', 'rowspan']),
+  TIME: new Set(['datetime']),
+  ABBR: new Set(['title']),
+};
+
+function isSafeReaderUrl(raw: string, allowDataImage = false): boolean {
+  // Strip ASCII control characters and whitespace that can bypass naive prefix checks
+  const cleaned = raw.replace(/[\u0000-\u0020\u007F]+/g, '').toLowerCase();
+  if (!cleaned) return false;
+  if (cleaned.startsWith('http://') || cleaned.startsWith('https://') || cleaned.startsWith('mailto:') || cleaned.startsWith('#') || cleaned.startsWith('/')) {
+    return true;
+  }
+  if (allowDataImage && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(cleaned)) {
+    return true;
+  }
+  return false;
+}
+
+function sanitizeReaderHtml(rawHtml: string): string {
   const parser = new DOMParser();
   const doc = parser.parseFromString(rawHtml, 'text/html');
-  for (const dangerous of doc.querySelectorAll('script, iframe, object, embed, form, style')) {
-    dangerous.remove();
-  }
-  for (const el of doc.querySelectorAll('*')) {
-    for (const attr of [...el.attributes]) {
-      const name = attr.name.toLowerCase();
-      if (name.startsWith('on') || (name === 'href' && attr.value.trim().toLowerCase().startsWith('javascript:'))) {
-        el.removeAttribute(attr.name);
+
+  const sanitizeNode = (node: Node): void => {
+    const children = [...node.childNodes];
+    for (const child of children) {
+      if (child.nodeType === Node.COMMENT_NODE) {
+        child.remove();
+        continue;
       }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const el = child as Element;
+      const tag = el.tagName.toUpperCase();
+
+      if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'IFRAME' || tag === 'OBJECT' || tag === 'EMBED' || tag === 'SVG' || tag === 'MATH' || tag === 'BASE' || tag === 'META' || tag === 'LINK' || tag === 'FORM' || tag === 'TEMPLATE') {
+        el.remove();
+        continue;
+      }
+
+      if (!ALLOWED_READER_TAGS.has(tag)) {
+        // Unwrap unknown benign wrappers while sanitizing descendants
+        sanitizeNode(el);
+        while (el.firstChild) {
+          el.parentNode?.insertBefore(el.firstChild, el);
+        }
+        el.remove();
+        continue;
+      }
+
+      const allowedAttrs = ALLOWED_ATTRS_BY_TAG[tag] ?? new Set<string>();
+      for (const attr of [...el.attributes]) {
+        const name = attr.name.toLowerCase();
+        if (!allowedAttrs.has(name)) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+        if (name === 'href') {
+          if (!isSafeReaderUrl(attr.value, false)) {
+            el.removeAttribute(attr.name);
+          } else {
+            el.setAttribute('rel', 'noopener noreferrer');
+          }
+        } else if (name === 'src') {
+          if (!isSafeReaderUrl(attr.value, tag === 'IMG')) {
+            el.removeAttribute(attr.name);
+          }
+        } else if (name === 'srcset') {
+          const safeParts = attr.value
+            .split(',')
+            .map((part) => part.trim())
+            .filter((part) => {
+              const urlPart = part.split(/\s+/)[0] ?? '';
+              return isSafeReaderUrl(urlPart, true);
+            });
+          if (safeParts.length === 0) el.removeAttribute(attr.name);
+          else el.setAttribute('srcset', safeParts.join(', '));
+        }
+      }
+
+      sanitizeNode(el);
     }
-  }
+  };
+
+  sanitizeNode(doc.body);
   return doc.body.innerHTML;
 }
 
-function toggleReaderModeOverlay(): boolean {
+let readerHost: HTMLDivElement | null = null;
+
+function closeReaderModeOverlay(): void {
+  if (!readerHost) return;
+  readerHost.remove();
+  readerHost = null;
+  document.documentElement.style.overflow = '';
+  ipcRenderer.send(IPC.READER_STATE_CHANGED, false);
+}
+
+function toggleReaderModeOverlay(locale: Locale = 'vi'): boolean {
   if (readerHost) {
-    readerHost.remove();
-    readerHost = null;
-    document.documentElement.style.overflow = '';
+    closeReaderModeOverlay();
     return false;
   }
 
   const clone = document.cloneNode(true) as Document;
   const article = new Readability(clone).parse();
   if (!article || !article.content) {
+    ipcRenderer.send(IPC.READER_STATE_CHANGED, false);
     return false;
   }
 
   const words = (article.textContent || '').trim().split(/\s+/).filter(Boolean).length;
   const readMins = Math.max(1, Math.round(words / 220));
-  const cleanHtml = sanitizeHtml(article.content);
+  const cleanHtml = sanitizeReaderHtml(article.content);
+  const isVi = locale === 'vi';
 
   readerHost = document.createElement('div');
   readerHost.id = 'min-reader-host';
@@ -195,10 +292,12 @@ function toggleReaderModeOverlay(): boolean {
 
   const bar = document.createElement('div');
   bar.className = 'bar';
+  const readTimeLabel = isVi ? `· ~${readMins} phút đọc` : `· ~${readMins} min read`;
+  const closeLabel = isVi ? 'Đóng (Esc)' : 'Close (Esc)';
   bar.innerHTML = `
     <div class="bar-group">
       <strong style="letter-spacing:-0.01em">Min Reader</strong>
-      <span style="color:var(--r-muted)">· ~${readMins} phút đọc</span>
+      <span style="color:var(--r-muted)">${readTimeLabel}</span>
     </div>
     <div class="bar-group">
       <button data-act="size-dec">A−</button>
@@ -209,7 +308,7 @@ function toggleReaderModeOverlay(): boolean {
       <button data-act="theme-dark" class="active">Dark</button>
       <button data-act="theme-paper">Paper</button>
       <button data-act="theme-sepia">Sepia</button>
-      <button data-act="close">Đóng (Esc)</button>
+      <button data-act="close">${closeLabel}</button>
     </div>
   `;
 
@@ -232,7 +331,7 @@ function toggleReaderModeOverlay(): boolean {
     if (!btn) return;
     const act = btn.dataset.act;
     if (act === 'close') {
-      toggleReaderModeOverlay();
+      closeReaderModeOverlay();
       return;
     }
     if (act === 'size-dec') {
@@ -259,6 +358,7 @@ function toggleReaderModeOverlay(): boolean {
 
   document.documentElement.style.overflow = 'hidden';
   document.documentElement.appendChild(readerHost);
+  ipcRenderer.send(IPC.READER_STATE_CHANGED, true);
   return true;
 }
 
@@ -293,13 +393,14 @@ function generateMinimalSelector(el: Element): string {
   return parts.join(' > ') || el.tagName.toLowerCase();
 }
 
-function startVisualElementPicker(): void {
+function startVisualElementPicker(locale: Locale = 'vi'): void {
   if (pickerCleanup) {
     pickerCleanup();
     pickerCleanup = null;
     return;
   }
 
+  const isVi = locale === 'vi';
   const host = document.createElement('div');
   host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
   const box = document.createElement('div');
@@ -308,7 +409,9 @@ function startVisualElementPicker(): void {
   const label = document.createElement('div');
   label.style.cssText =
     'position:fixed;top:12px;left:50%;transform:translateX(-50%);padding:7px 14px;border-radius:8px;background:#182028;color:#eef2f6;border:1px solid rgba(125,166,184,0.45);font:12px "Segoe UI Variable Text",system-ui,sans-serif;box-shadow:0 10px 28px rgba(0,0,0,0.45);pointer-events:none;';
-  label.textContent = 'Min Element Picker — Bấm vào phần tử cần ẩn · Cuộn để chọn khối cha · Esc để hủy';
+  label.textContent = isVi
+    ? 'Min Element Picker — Bấm vào phần tử cần ẩn · Cuộn để chọn khối cha · Esc để hủy'
+    : 'Min Element Picker — Click element to hide · Scroll up for parent · Esc to cancel';
   host.append(box, label);
   document.documentElement.appendChild(host);
 
@@ -322,7 +425,10 @@ function startVisualElementPicker(): void {
     box.style.top = `${rect.top}px`;
     box.style.width = `${rect.width}px`;
     box.style.height = `${rect.height}px`;
-    label.textContent = `Ẩn: ${generateMinimalSelector(target)}  (Click để xác nhận · Esc hủy)`;
+    const sel = generateMinimalSelector(target);
+    label.textContent = isVi
+      ? `Ẩn: ${sel}  (Click để xác nhận · Esc hủy)`
+      : `Hide: ${sel}  (Click to confirm · Esc cancel)`;
   };
 
   const onMove = (e: MouseEvent) => {
@@ -343,7 +449,9 @@ function startVisualElementPicker(): void {
     e.stopPropagation();
     if (hovered) {
       const selector = generateMinimalSelector(hovered);
-      appendStyle('min-shield-picked', `${selector} { display: none !important; }`);
+      pickedSelectors.add(selector);
+      const css = [...pickedSelectors].map((s) => `${s} { display: none !important; }`).join('\n');
+      appendStyle('min-shield-picked', css);
       ipcRenderer.send(IPC.PICKER_SAVE_SELECTOR, window.location.hostname.replace(/^www\./, ''), selector);
     }
     cleanup();
@@ -396,7 +504,8 @@ window.addEventListener(
   'keydown',
   (ev) => {
     if (ev.key === 'Escape' && readerHost) {
-      toggleReaderModeOverlay();
+      ev.preventDefault();
+      closeReaderModeOverlay();
     }
   },
   true,
@@ -406,8 +515,14 @@ window.addEventListener(
 // Origin-Strict Password Vault Autofill & Save Capture (Isolated Shadow DOM)
 // ============================================================================
 let autofillHost: HTMLDivElement | null = null;
+let autofillKeyCleanup: (() => void) | null = null;
+let lastCapturedCredKey = '';
 
 function dismissAutofillPopup(): void {
+  if (autofillKeyCleanup) {
+    autofillKeyCleanup();
+    autofillKeyCleanup = null;
+  }
   if (autofillHost) {
     autofillHost.remove();
     autofillHost = null;
@@ -423,16 +538,33 @@ function setNativeInputValue(input: HTMLInputElement, value: string): void {
 
 function findUsernameInputForPassword(pwInput: HTMLInputElement): HTMLInputElement | null {
   const scope: ParentNode = pwInput.form || document;
-  const inputs = [...scope.querySelectorAll('input')].filter((el) => {
+  const allInputs = [...scope.querySelectorAll('input')];
+  const candidates = allInputs.filter((el) => {
     const t = (el.type || 'text').toLowerCase();
     return ['text', 'email', 'tel'].includes(t) && !el.disabled && !el.readOnly && el.offsetParent !== null;
   });
-  const pwIdx = [...scope.querySelectorAll('input')].indexOf(pwInput);
-  const allInputs = [...scope.querySelectorAll('input')];
+  const pwIdx = allInputs.indexOf(pwInput);
   for (let i = pwIdx - 1; i >= 0; i--) {
-    if (inputs.includes(allInputs[i])) return allInputs[i];
+    if (candidates.includes(allInputs[i])) return allInputs[i];
   }
-  return inputs[0] ?? null;
+  return candidates[0] ?? null;
+}
+
+function tryCaptureCredentials(scope: ParentNode): void {
+  const pwInput = scope.querySelector('input[type="password"]') as HTMLInputElement | null;
+  if (!pwInput || !pwInput.value) return;
+  const userInput = findUsernameInputForPassword(pwInput);
+  const username = userInput?.value?.trim() || '';
+  if (!username) return;
+
+  const dedupeKey = `${window.location.origin}|${username}|${pwInput.value.length}`;
+  if (dedupeKey === lastCapturedCredKey) return;
+  lastCapturedCredKey = dedupeKey;
+  setTimeout(() => {
+    if (lastCapturedCredKey === dedupeKey) lastCapturedCredKey = '';
+  }, 5000);
+
+  ipcRenderer.send(IPC.VAULT_CAPTURE_SUBMIT, document.title, username, pwInput.value);
 }
 
 async function maybeShowAutofillPopup(anchorInput: HTMLInputElement, pwInput: HTMLInputElement): Promise<void> {
@@ -447,16 +579,26 @@ async function maybeShowAutofillPopup(anchorInput: HTMLInputElement, pwInput: HT
     if (!matches || matches.length === 0) return;
 
     dismissAutofillPopup();
+    const visibleMatches = matches.slice(0, 5);
     const rect = anchorInput.getBoundingClientRect();
+    const popupW = Math.min(340, Math.max(220, Math.round(rect.width)));
+    const estH = 38 + visibleMatches.length * 44;
+
+    // Clamp cleanly inside viewport (flip above input if bottom overflows)
+    const clampedLeft = Math.max(8, Math.min(window.innerWidth - popupW - 8, Math.round(rect.left)));
+    const clampedTop =
+      rect.bottom + 4 + estH > window.innerHeight - 8 && rect.top - estH - 4 > 8
+        ? Math.round(rect.top - estH - 4)
+        : Math.max(8, Math.min(window.innerHeight - estH - 8, Math.round(rect.bottom + 4)));
+
     autofillHost = document.createElement('div');
-    autofillHost.style.cssText = `position:fixed;left:${Math.round(rect.left)}px;top:${Math.round(rect.bottom + 4)}px;z-index:2147483647;`;
+    autofillHost.style.cssText = `position:fixed;left:${clampedLeft}px;top:${clampedTop}px;z-index:2147483647;`;
     const shadow = autofillHost.attachShadow({ mode: 'closed' });
 
     const style = document.createElement('style');
     style.textContent = `
       .box {
-        min-width: ${Math.max(220, Math.round(rect.width))}px;
-        max-width: 340px;
+        width: ${popupW}px;
         background: #182028; color: #eef2f6;
         border: 1px solid rgba(125,166,184,0.42); border-radius: 9px;
         box-shadow: 0 14px 36px rgba(0,0,0,0.45); padding: 6px;
@@ -468,7 +610,7 @@ async function maybeShowAutofillPopup(anchorInput: HTMLInputElement, pwInput: HT
         background: transparent; border: none; color: #eef2f6; cursor: pointer;
         display: flex; flex-direction: column; gap: 1px; font: inherit;
       }
-      button:hover { background: rgba(125,166,184,0.20); }
+      button:hover, button.active { background: rgba(125,166,184,0.22); }
       .sub { font-size: 11px; color: #8d9aa8; }
     `;
 
@@ -479,15 +621,12 @@ async function maybeShowAutofillPopup(anchorInput: HTMLInputElement, pwInput: HT
     hdr.textContent = 'Min Vault Autofill';
     box.appendChild(hdr);
 
-    for (const m of matches.slice(0, 5)) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.innerHTML = `<strong></strong><span class="sub"></span>`;
-      btn.querySelector('strong')!.textContent = m.username || m.title;
-      btn.querySelector('.sub')!.textContent = `${m.title} · ••••••••`;
-      btn.addEventListener('mousedown', async (e) => {
-        e.preventDefault();
-        const creds = (await ipcRenderer.invoke(IPC.VAULT_AUTOFILL_REQUEST, m.id)) as {
+    const buttons: HTMLButtonElement[] = [];
+    let selectedIdx = 0;
+
+    const applyMatch = async (id: string) => {
+      try {
+        const creds = (await ipcRenderer.invoke(IPC.VAULT_AUTOFILL_REQUEST, id)) as {
           username: string;
           password: string;
         } | null;
@@ -496,13 +635,62 @@ async function maybeShowAutofillPopup(anchorInput: HTMLInputElement, pwInput: HT
           if (userInput && creds.username) setNativeInputValue(userInput, creds.username);
           setNativeInputValue(pwInput, creds.password);
         }
+      } catch {
+        // Ignore
+      } finally {
         dismissAutofillPopup();
+      }
+    };
+
+    const syncHighlight = () => {
+      buttons.forEach((b, i) => b.classList.toggle('active', i === selectedIdx));
+    };
+
+    for (const [idx, m] of visibleMatches.entries()) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const strong = document.createElement('strong');
+      strong.textContent = m.username || m.title;
+      const sub = document.createElement('span');
+      sub.className = 'sub';
+      sub.textContent = `${m.title} · ••••••••`;
+      btn.append(strong, sub);
+      btn.addEventListener('mouseenter', () => {
+        selectedIdx = idx;
+        syncHighlight();
       });
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+        void applyMatch(m.id);
+      });
+      buttons.push(btn);
       box.appendChild(btn);
     }
 
+    syncHighlight();
     shadow.append(style, box);
     document.documentElement.appendChild(autofillHost);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!autofillHost) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dismissAutofillPopup();
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx + 1) % visibleMatches.length;
+        syncHighlight();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        selectedIdx = (selectedIdx - 1 + visibleMatches.length) % visibleMatches.length;
+        syncHighlight();
+      } else if (e.key === 'Enter' && e.altKey) {
+        e.preventDefault();
+        void applyMatch(visibleMatches[selectedIdx].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    autofillKeyCleanup = () => window.removeEventListener('keydown', onKeyDown, true);
   } catch {
     // Ignore
   }
@@ -520,7 +708,7 @@ window.addEventListener(
       void maybeShowAutofillPopup(target, target);
       return;
     }
-    const formPw = target.form?.querySelector('input[type="password"]') as HTMLInputElement | null;
+    const formPw = (target.form || document).querySelector('input[type="password"]') as HTMLInputElement | null;
     if (formPw && ['text', 'email', 'tel'].includes((target.type || 'text').toLowerCase())) {
       void maybeShowAutofillPopup(target, formPw);
       return;
@@ -532,32 +720,50 @@ window.addEventListener(
 
 window.addEventListener('scroll', dismissAutofillPopup, { passive: true });
 window.addEventListener('click', (e) => {
-  if (autofillHost && e.target !== autofillHost && !(e.target instanceof HTMLInputElement)) {
+  const path = typeof e.composedPath === 'function' ? e.composedPath() : [];
+  if (autofillHost && !path.includes(autofillHost) && !(e.target instanceof HTMLInputElement)) {
     dismissAutofillPopup();
   }
-});
+
+  // SPA login capture: detect submit/login button clicks when a password field is filled
+  const btn = (e.target as HTMLElement | null)?.closest('button, input[type="submit"], [role="button"]');
+  if (btn) {
+    const form = btn.closest('form');
+    tryCaptureCredentials(form || document);
+  }
+}, true);
 
 window.addEventListener(
   'submit',
   (ev) => {
     const form = ev.target;
     if (!(form instanceof HTMLFormElement)) return;
-    const pwInput = form.querySelector('input[type="password"]') as HTMLInputElement | null;
-    if (!pwInput || !pwInput.value) return;
-    const userInput = findUsernameInputForPassword(pwInput);
-    const username = userInput?.value?.trim() || '';
-    if (!username) return;
-    ipcRenderer.send(IPC.VAULT_CAPTURE_SUBMIT, document.title, username, pwInput.value);
+    tryCaptureCredentials(form);
+    if (formDirtySent) {
+      formDirtySent = false;
+      ipcRenderer.send(IPC.CONTENT_FORM_DIRTY, false);
+    }
   },
   true,
 );
 
-ipcRenderer.on(IPC.READER_TOGGLE, () => {
-  toggleReaderModeOverlay();
+window.addEventListener(
+  'reset',
+  () => {
+    if (formDirtySent) {
+      formDirtySent = false;
+      ipcRenderer.send(IPC.CONTENT_FORM_DIRTY, false);
+    }
+  },
+  true,
+);
+
+ipcRenderer.on(IPC.READER_TOGGLE, (_e, locale?: Locale) => {
+  toggleReaderModeOverlay(locale ?? 'vi');
 });
 
-ipcRenderer.on(IPC.PICKER_START, () => {
-  startVisualElementPicker();
+ipcRenderer.on(IPC.PICKER_START, (_e, locale?: Locale) => {
+  startVisualElementPicker(locale ?? 'vi');
 });
 
 // Scroll & dirty form telemetry for Adaptive Eco Engine
@@ -593,6 +799,15 @@ window.addEventListener(
   },
   { capture: true, passive: true },
 );
+
+const resetFormDirtyOnNav = () => {
+  if (formDirtySent) {
+    formDirtySent = false;
+    ipcRenderer.send(IPC.CONTENT_FORM_DIRTY, false);
+  }
+};
+window.addEventListener('popstate', resetFormDirtyOnNav);
+window.addEventListener('hashchange', resetFormDirtyOnNav);
 
 if (document.readyState === 'loading') {
   document.addEventListener('DOMContentLoaded', () => void applyCosmeticShield(), { once: true });

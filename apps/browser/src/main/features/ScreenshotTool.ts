@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { extname, join } from 'node:path';
 import { app, clipboard, ClipboardItem, dialog, nativeImage, type WebContents } from 'electron';
-import type { ScreenshotCapturePayload } from '@minbrowser/shared';
+import type { Locale, ScreenshotCapturePayload } from '@minbrowser/shared';
 
 const MAX_FULLPAGE_HEIGHT = 12_000;
 
@@ -117,19 +117,45 @@ export class ScreenshotTool {
     }
   }
 
-  public async saveDataUrlToFile(dataUrl: string, suggestedTitle: string): Promise<string | null> {
+  public async saveDataUrlToFile(
+    dataUrl: string,
+    suggestedTitle: string,
+    format: 'png' | 'jpeg' | 'webp' = 'png',
+    locale: Locale = 'vi',
+  ): Promise<string | null> {
     const safeName = (suggestedTitle || 'minbrowser-screenshot')
       .replace(/[<>:"/\\|?*]+/g, '_')
       .slice(0, 56);
+    const ext = format === 'jpeg' ? 'jpg' : format;
     const res = await dialog.showSaveDialog({
-      title: 'Lưu ảnh chụp màn hình',
-      defaultPath: join(app.getPath('pictures'), `${safeName}-${Date.now()}.png`),
-      filters: [{ name: 'PNG Image', extensions: ['png'] }],
+      title: locale === 'vi' ? 'Lưu ảnh chụp màn hình' : 'Save Screenshot',
+      defaultPath: join(app.getPath('pictures'), `${safeName}-${Date.now()}.${ext}`),
+      filters: [
+        { name: 'PNG Image', extensions: ['png'] },
+        { name: 'JPEG Image', extensions: ['jpg', 'jpeg'] },
+        { name: 'WebP Image', extensions: ['webp'] },
+      ],
     });
     if (res.canceled || !res.filePath) return null;
 
-    const img = nativeImage.createFromDataURL(dataUrl);
-    writeFileSync(res.filePath, img.toPNG());
-    return res.filePath;
+    try {
+      const chosenExt = extname(res.filePath).toLowerCase();
+      if (chosenExt === '.webp' && dataUrl.startsWith('data:image/webp;base64,')) {
+        const b64 = dataUrl.slice('data:image/webp;base64,'.length);
+        writeFileSync(res.filePath, Buffer.from(b64, 'base64'));
+      } else if ((chosenExt === '.jpg' || chosenExt === '.jpeg') && dataUrl.startsWith('data:image/jpeg;base64,')) {
+        const b64 = dataUrl.slice('data:image/jpeg;base64,'.length);
+        writeFileSync(res.filePath, Buffer.from(b64, 'base64'));
+      } else {
+        const img = nativeImage.createFromDataURL(dataUrl);
+        if (img.isEmpty()) return null;
+        const buf = chosenExt === '.jpg' || chosenExt === '.jpeg' ? img.toJPEG(92) : img.toPNG();
+        writeFileSync(res.filePath, buf);
+      }
+      return res.filePath;
+    } catch (err) {
+      console.warn('[Screenshot] Save failed:', err);
+      return null;
+    }
   }
 }

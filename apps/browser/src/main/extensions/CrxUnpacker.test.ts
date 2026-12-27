@@ -87,13 +87,24 @@ describe('CrxUnpacker', () => {
     expect(readFileSync(join(outDir, 'popup', 'index.html'), 'utf-8')).toBe('<h1>Hi</h1>');
   });
 
-  it('rejects Zip Slip path traversal entries', () => {
+  it('rejects Zip Slip path traversal entries and drive letters, while allowing valid filenames containing double dots', () => {
     const maliciousZip = buildMinimalZip([
       { name: '../evil.txt', content: Buffer.from('nope', 'utf-8') },
+    ]);
+    const driveLetterZip = buildMinimalZip([
+      { name: 'C:/Windows/evil.txt', content: Buffer.from('nope', 'utf-8') },
+    ]);
+    const safeDotsZip = buildMinimalZip([
+      { name: 'chunks/foo..bar.js', content: Buffer.from('console.log(1);', 'utf-8') },
     ]);
     const outDir = mkdtempSync(join(tmpdir(), 'min-crx-slip-'));
     dirs.push(outDir);
 
     expect(() => extractZipBufferToDir(maliciousZip, outDir)).toThrow(/unsafe archive path/i);
+    expect(() => extractZipBufferToDir(driveLetterZip, outDir)).toThrow(/unsafe archive path/i);
+
+    const extracted = extractZipBufferToDir(safeDotsZip, outDir);
+    expect(extracted.length).toBe(1);
+    expect(readFileSync(join(outDir, 'chunks', 'foo..bar.js'), 'utf-8')).toBe('console.log(1);');
   });
 });

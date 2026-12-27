@@ -6,6 +6,8 @@ import {
   type ChromeContextMenuRequest,
   type OmniboxSuggestion,
   type SitePermissionDecision,
+  type WebPanelItem,
+  type Workspace,
 } from '@minbrowser/shared';
 
 const chromeApi = {
@@ -47,6 +49,7 @@ const chromeApi = {
   toggleMaximizeWindow: () => ipcRenderer.invoke(IPC.WIN_MAXIMIZE_TOGGLE),
   closeWindow: () => ipcRenderer.invoke(IPC.WIN_CLOSE),
   openDevTools: () => ipcRenderer.invoke(IPC.WIN_DEVTOOLS_ACTIVE),
+  openNewWindow: () => ipcRenderer.invoke(IPC.WIN_NEW_NORMAL),
   openIncognitoWindow: () => ipcRenderer.invoke(IPC.WIN_NEW_INCOGNITO),
 
   createTab: (url?: string) => ipcRenderer.invoke(IPC.TAB_CREATE, url),
@@ -61,7 +64,9 @@ const chromeApi = {
   goForward: () => ipcRenderer.invoke(IPC.TAB_FORWARD),
   reload: () => ipcRenderer.invoke(IPC.TAB_RELOAD),
   stop: () => ipcRenderer.invoke(IPC.TAB_STOP),
-  duplicateTab: (tabId: string) => ipcRenderer.invoke(IPC.TAB_DUPLICATE, tabId),
+  reopenClosedTab: () => ipcRenderer.invoke(IPC.TAB_REOPEN_CLOSED),
+  reorderTab: (tabId: string, targetTabId: string, targetGroupId?: string | null) =>
+    ipcRenderer.invoke(IPC.TAB_REORDER, tabId, targetTabId, targetGroupId),
   printPage: () => ipcRenderer.invoke(IPC.TAB_PRINT),
   exportPdf: (): Promise<string | null> => ipcRenderer.invoke(IPC.TAB_EXPORT_PDF),
   zoomIn: () => ipcRenderer.invoke(IPC.TAB_ZOOM_IN),
@@ -74,6 +79,8 @@ const chromeApi = {
   deleteTabGroup: (groupId: string) => ipcRenderer.invoke(IPC.TAB_GROUP_DELETE, groupId),
   setTabGroup: (tabId: string, groupId: string | null) =>
     ipcRenderer.invoke(IPC.TAB_SET_GROUP, tabId, groupId),
+  updateTabGroup: (groupId: string, patch: { name?: string; color?: string }) =>
+    ipcRenderer.invoke(IPC.TAB_GROUP_UPDATE, groupId, patch),
 
   openFind: () => ipcRenderer.invoke(IPC.FIND_OPEN),
   findQuery: (query: string, matchCase?: boolean) => ipcRenderer.invoke(IPC.FIND_QUERY, query, matchCase),
@@ -85,8 +92,9 @@ const chromeApi = {
   setSplitRatio: (ratio: number) => ipcRenderer.invoke(IPC.SPLIT_SET_RATIO, ratio),
   swapSplitPanes: () => ipcRenderer.invoke(IPC.SPLIT_SWAP),
   toggleWebPanel: (panelId: string) => ipcRenderer.invoke(IPC.WEBPANEL_TOGGLE, panelId),
+  addWebPanel: (payload: { title: string; url: string; icon?: WebPanelItem['icon'] }): Promise<WebPanelItem | null> =>
+    ipcRenderer.invoke(IPC.WEBPANEL_ADD, payload),
 
-  openPeek: (url: string) => ipcRenderer.invoke(IPC.PEEK_OPEN, url),
   closePeek: () => ipcRenderer.invoke(IPC.PEEK_CLOSE),
   promotePeekToTab: () => ipcRenderer.invoke(IPC.PEEK_PROMOTE_TO_TAB),
   peekBack: () => ipcRenderer.invoke(IPC.PEEK_BACK),
@@ -96,17 +104,17 @@ const chromeApi = {
   toggleSmartDarkMode: (): Promise<boolean> => ipcRenderer.invoke(IPC.DARK_MODE_TOGGLE),
   togglePictureInPicture: (tabId?: string): Promise<boolean> => ipcRenderer.invoke(IPC.PIP_TOGGLE, tabId),
   toggleMediaPlayPause: (tabId: string) => ipcRenderer.invoke(IPC.MEDIA_PLAY_PAUSE, tabId),
+  dismissMedia: () => ipcRenderer.invoke(IPC.MEDIA_DISMISS),
   captureScreenshot: (mode: 'visible' | 'fullpage' = 'visible') =>
-    ipcRenderer.invoke(IPC.SCREENSHOT_CAPTURE, mode),
+    ipcRenderer.invoke(IPC.SCREENSHOT_CAPTURE, mode, true),
   startElementPicker: () => ipcRenderer.invoke(IPC.PICKER_START),
   deleteCustomSelector: (id: string) => ipcRenderer.invoke(IPC.PICKER_DELETE_SELECTOR, id),
 
   switchWorkspace: (workspaceId: string) => ipcRenderer.invoke(IPC.WORKSPACE_SWITCH, workspaceId),
-  createWorkspace: (name: string) => ipcRenderer.invoke(IPC.WORKSPACE_CREATE, name),
+  createWorkspace: (input: string | { name: string; icon?: Workspace['icon']; accentColor?: string }) =>
+    ipcRenderer.invoke(IPC.WORKSPACE_CREATE, input),
   renameWorkspace: (workspaceId: string, name: string) =>
     ipcRenderer.invoke(IPC.WORKSPACE_RENAME, workspaceId, name),
-  updateTabGroup: (groupId: string, patch: { name?: string; color?: string }) =>
-    ipcRenderer.invoke(IPC.TAB_GROUP_UPDATE, groupId, patch),
 
   getOmniboxSuggestions: (query: string): Promise<OmniboxSuggestion[]> =>
     ipcRenderer.invoke(IPC.OMNIBOX_SUGGEST, query),

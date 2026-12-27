@@ -8,26 +8,41 @@
 }
 
 .shot-toolbar {
-  height: 54px;
-  padding: 0 18px;
+  min-height: 52px;
+  padding: 8px 16px;
   border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-shell);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.shot-meta-bar {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 12px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
   flex-shrink: 0;
 }
 
 .shot-group {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
 .shot-tool-btn {
-  height: 32px;
-  padding: 0 10px;
+  height: 30px;
+  padding: 0 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-hairline);
   background: var(--bg-surface);
@@ -35,13 +50,18 @@
   font-size: 12px;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   transition: all 130ms var(--ease-craft);
 }
 
-.shot-tool-btn:hover {
+.shot-tool-btn:hover:not(:disabled) {
   background: var(--bg-surface-hover);
   color: var(--text-primary);
+}
+
+.shot-tool-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .shot-tool-btn.active {
@@ -51,8 +71,8 @@
 }
 
 .color-dot {
-  width: 20px;
-  height: 20px;
+  width: 18px;
+  height: 18px;
   border-radius: 99px;
   border: 2px solid transparent;
   transition: transform 120ms ease, border-color 120ms ease;
@@ -60,7 +80,7 @@
 
 .color-dot.active {
   border-color: var(--text-primary);
-  transform: scale(1.12);
+  transform: scale(1.14);
 }
 
 .shot-stage {
@@ -70,16 +90,40 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: 28px;
+  padding: 24px;
   background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 0);
   background-size: 20px 20px;
 }
 
+:root[data-mode='light'] .shot-stage {
+  background-image: radial-gradient(rgba(20, 32, 44, 0.08) 1px, transparent 0);
+}
+
+.shot-canvas-wrap {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+}
+
 .shot-canvas {
-  max-width: 100%;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
   cursor: crosshair;
   display: block;
+}
+
+.shot-text-input {
+  position: absolute;
+  z-index: 5;
+  min-width: 160px;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 6px;
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--accent);
+  color: var(--text-primary);
+  font-size: 13px;
+  box-shadow: var(--shadow-popover);
+  user-select: text;
 }

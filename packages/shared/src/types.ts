@@ -10,6 +10,14 @@ export type Locale = 'vi' | 'en';
 export type SearchEngineId = 'google' | 'duckduckgo' | 'bing' | 'brave';
 export type NewTabWallpaper = 'nordic-mist' | 'matte' | 'subtle-grain';
 
+export const GROUP_COLOR_SWATCHES: ReadonlyArray<{ name: string; color: string }> = [
+  { name: 'Glacier Slate', color: '#7DA6B8' },
+  { name: 'Nordic Sage', color: '#8FA896' },
+  { name: 'Satin Champagne', color: '#C8A97E' },
+  { name: 'Muted Rose', color: '#B88894' },
+  { name: 'Signal Amber', color: '#D97B48' },
+];
+
 export interface Workspace {
   id: string;
   name: string;
@@ -91,6 +99,12 @@ export interface VaultEntrySummary {
   lastUsedAt: number | null;
 }
 
+export interface VaultStatus {
+  locked: boolean;
+  dpapiAvailable: boolean;
+  error?: string;
+}
+
 export interface PendingSaveCredential {
   id: string;
   origin: string;
@@ -98,9 +112,19 @@ export interface PendingSaveCredential {
   title: string;
   username: string;
   password: string;
+  windowId?: string;
+  tabId?: string;
 }
 
 export type SyncBackendMode = 'disabled' | 'local-folder' | 'webdav';
+
+export type SyncTombstoneEntity = 'bookmark' | 'speed_dial' | 'custom_cosmetic' | 'vault' | 'note';
+
+export interface SyncTombstoneRecord {
+  entityType: SyncTombstoneEntity;
+  entityKey: string;
+  deletedAt: number;
+}
 
 export interface SyncConfig {
   mode: SyncBackendMode;
@@ -110,6 +134,8 @@ export interface SyncConfig {
   hasWebdavPassword: boolean;
   hasPassphrase: boolean;
   includeVault: boolean;
+  autoSyncEnabled: boolean;
+  autoSyncIntervalMinutes: number;
   lastSyncedAt: number | null;
   lastSyncSummary: string | null;
 }
@@ -120,8 +146,27 @@ export interface SyncRunResult {
   speedDialMerged: number;
   customRulesMerged: number;
   vaultMerged: number;
+  notesMerged: number;
   syncedAt: number;
   error?: string;
+  errorCode?:
+    | 'disabled'
+    | 'passphrase_short'
+    | 'folder_missing'
+    | 'webdav_url_missing'
+    | 'webdav_url_invalid'
+    | 'webdav_http_error'
+    | 'webdav_timeout'
+    | 'decrypt_failed'
+    | 'unknown';
+}
+
+export interface NoteRecord {
+  id: string;
+  title: string;
+  content: string;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export type ContextMenuIconName =
@@ -241,6 +286,12 @@ export interface DownloadItemRecord {
   state: DownloadState;
   startedAt: number;
   completedAt: number | null;
+  fileExists?: boolean;
+}
+
+export interface DownloadActionResult {
+  ok: boolean;
+  missing?: boolean;
 }
 
 export interface ExtensionRecord {
@@ -251,6 +302,11 @@ export interface ExtensionRecord {
   description: string;
   path: string;
   enabled: boolean;
+  allowFileAccess: boolean;
+  allowInIncognito: boolean;
+  manifestVersion: number;
+  permissions: string[];
+  hostPermissions: string[];
   iconDataUrl: string | null;
   popupPath: string | null;
   optionsPage: string | null;
@@ -274,6 +330,20 @@ export interface PendingPermissionRequest {
   label: string;
 }
 
+export interface SiteRulesOverview {
+  shieldOverrides: Array<{ domain: string; enabled: boolean }>;
+  customCosmetics: CustomCosmeticRule[];
+  siteZooms: Array<{ domain: string; zoomFactor: number }>;
+  siteDarkModes: string[];
+}
+
+export interface ClearBrowsingDataOptions {
+  history: boolean;
+  cookies: boolean;
+  cache: boolean;
+  storage: boolean;
+}
+
 export interface FindInPageState {
   open: boolean;
   query: string;
@@ -290,8 +360,10 @@ export interface WidevineStatus {
 }
 
 export interface DetectedBrowserProfile {
+  id: string;
   browser: 'chrome' | 'edge' | 'brave';
   label: string;
+  profileName: string;
   profilePath: string;
   hasBookmarks: boolean;
   hasHistory: boolean;
@@ -299,6 +371,7 @@ export interface DetectedBrowserProfile {
 
 export interface ImportResult {
   browser: 'chrome' | 'edge' | 'brave';
+  profileName?: string;
   bookmarksImported: number;
   historyImported: number;
 }
@@ -375,6 +448,8 @@ export interface BrowserSettings {
   newTabShowClock: boolean;
   newTabShowSpeedDial: boolean;
   newTabShowTelemetry: boolean;
+  downloadPath: string;
+  downloadAskWhereToSave: boolean;
 }
 
 export interface WebPanelItem {
@@ -382,10 +457,12 @@ export interface WebPanelItem {
   title: string;
   url: string;
   icon: 'message' | 'send' | 'sparkles' | 'music' | 'file-text' | 'globe';
+  sortOrder?: number;
 }
 
 export interface BrowserSnapshot {
   isIncognito: boolean;
+  appVersion: string;
   workspaces: Workspace[];
   activeWorkspaceId: string;
   tabGroups: TabGroup[];
@@ -434,11 +511,13 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
   newTabShowClock: true,
   newTabShowSpeedDial: true,
   newTabShowTelemetry: true,
+  downloadPath: '',
+  downloadAskWhereToSave: false,
 };
 
 export const DEFAULT_WEB_PANELS: WebPanelItem[] = [
-  { id: 'panel-chatgpt', title: 'ChatGPT', url: 'https://chatgpt.com', icon: 'sparkles' },
-  { id: 'panel-messenger', title: 'Messenger', url: 'https://www.messenger.com', icon: 'message' },
-  { id: 'panel-telegram', title: 'Telegram', url: 'https://web.telegram.org', icon: 'send' },
-  { id: 'panel-notes', title: 'Ghi chú', url: 'min://notes', icon: 'file-text' },
+  { id: 'panel-chatgpt', title: 'ChatGPT', url: 'https://chatgpt.com', icon: 'sparkles', sortOrder: 0 },
+  { id: 'panel-messenger', title: 'Messenger', url: 'https://www.messenger.com', icon: 'message', sortOrder: 1 },
+  { id: 'panel-telegram', title: 'Telegram', url: 'https://web.telegram.org', icon: 'send', sortOrder: 2 },
+  { id: 'panel-notes', title: 'Ghi chú', url: 'min://notes', icon: 'file-text', sortOrder: 3 },
 ];

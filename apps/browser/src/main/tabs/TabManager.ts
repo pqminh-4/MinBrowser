@@ -1,14 +1,16 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { app, clipboard, dialog, screen, session, WebContentsView } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, nativeTheme, screen, session, WebContentsView } from 'electron';
 import {
   DEFAULT_WEB_PANELS,
   extractHostname,
+  IPC,
   resolveOmniboxInput,
   type BrowserSettings,
   type BrowserSnapshot,
   type EcoStats,
   type FindInPageState,
+  type Locale,
   type MediaSummary,
   type OmniboxSuggestion,
   type PeekPreviewState,
@@ -37,7 +39,51 @@ interface LiveViewRecord {
 
 const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
 
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function buildErrorPageDataUrl(
+  failedUrl: string,
+  errorCode: number,
+  errorDescription: string,
+  locale: Locale,
+): string {
+  const isVi = locale === 'vi';
+  const title = isVi ? 'Không thể tải trang này' : 'This page could not be loaded';
+  const retryText = isVi ? 'Thử tải lại' : 'Retry';
+  const backText = isVi ? 'Quay lại' : 'Go Back';
+  const safeUrl = escapeHtml(failedUrl);
+  const safeDesc = escapeHtml(errorDescription || 'ERR_FAILED');
+  const html = `<!doctype html><html lang="${locale}"><head><meta charset="utf-8"><title>${title}</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#151a20;color:#eef2f6;font-family:'Segoe UI Variable Text',system-ui,sans-serif;padding:24px;}
+  .card{max-width:520px;width:100%;padding:28px;border-radius:12px;background:#1c242d;border:1px solid rgba(255,255,255,0.1);}
+  h1{margin:0 0 10px;font-size:20px;font-weight:600;}
+  p{margin:0 0 14px;color:#98a6b5;font-size:13.5px;line-height:1.5;word-break:break-word;}
+  code{display:inline-block;padding:3px 8px;border-radius:6px;background:rgba(255,255,255,0.06);color:#d4a66a;font-family:Consolas,monospace;font-size:12px;margin-bottom:18px;}
+  .row{display:flex;gap:10px;}
+  a,button{height:34px;padding:0 16px;border-radius:8px;border:1px solid rgba(125,166,184,0.45);background:rgba(125,166,184,0.18);color:#eef2f6;font:500 13px inherit;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;}
+  button.sec{border-color:rgba(255,255,255,0.14);background:transparent;color:#98a6b5;}
+</style></head><body><div class="card">
+  <h1>${title}</h1>
+  <p>${safeUrl}</p>
+  <code>${safeDesc} (${errorCode})</code>
+  <div class="row">
+    <a href="${safeUrl}">${retryText}</a>
+    <button class="sec" onclick="history.back()">${backText}</button>
+  </div>
+</div></body></html>`;
+  return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
+}
+
 export interface TabManagerDeps {
+  windowId: string;
   db: MinDatabase;
   shield: ShieldManager;
   downloads: DownloadManager;
@@ -49,6 +95,7 @@ export interface TabManagerDeps {
   onOpenIncognitoUrl: (url: string) => void;
   onCaptureScreenshot: (mode: 'visible' | 'fullpage') => void;
   isIncognito: boolean;
+  restoreSession?: boolean;
   preloadDir: string;
   rendererOutDir: string;
   onChanged: () => void;
@@ -56,6 +103,7 @@ export interface TabManagerDeps {
 }
 
 export class TabManager {
+  public readonly windowId: string;
   private readonly db: MinDatabase;
   private readonly shield: ShieldManager;
   private readonly downloads: DownloadManager;
@@ -67,6 +115,7 @@ export class TabManager {
   private readonly onOpenIncognitoUrl: (url: string) => void;
   private readonly onCaptureScreenshot: (mode: 'visible' | 'fullpage') => void;
   public readonly isIncognito: boolean;
+  private readonly restoreSessionEnabled: boolean;
   private readonly incognitoPartition: string;
   private readonly preloadDir: string;
   private readonly rendererOutDir: string;
@@ -98,6 +147,9 @@ export class TabManager {
   private liveViews = new Map<string, LiveViewRecord>();
   private webPanelViews = new Map<string, WebContentsView>();
   private hibernatedSavedKB = new Map<string, number>();
+  private restoringScrollTabs = new Set<string>();
+  private virtualBackToNewTab = new Set<string>();
+  private lastMediaTabId: string | null = null;
   private closedStack: Array<{ url: string; title: string; workspaceId: string }> = [];
 
   private ecoStats: EcoStats = {
@@ -110,9 +162,11 @@ export class TabManager {
 
   private ecoCheckInterval: NodeJS.Timeout | null = null;
   private metricsInterval: NodeJS.Timeout | null = null;
+  private initialMetricsTimer: NodeJS.Timeout | null = null;
   private persistTimer: NodeJS.Timeout | null = null;
 
   constructor(deps: TabManagerDeps) {
+    this.windowId = deps.windowId;
     this.db = deps.db;
     this.shield = deps.shield;
     this.downloads = deps.downloads;
@@ -124,6 +178,7 @@ export class TabManager {
     this.onOpenIncognitoUrl = deps.onOpenIncognitoUrl;
     this.onCaptureScreenshot = deps.onCaptureScreenshot;
     this.isIncognito = deps.isIncognito;
+    this.restoreSessionEnabled = deps.restoreSession !== false && !deps.isIncognito;
     this.incognitoPartition = `incognito-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     this.preloadDir = deps.preloadDir;
     this.rendererOutDir = deps.rendererOutDir;
@@ -131,6 +186,7 @@ export class TabManager {
     this.onLayoutNeeded = deps.onLayoutNeeded;
 
     this.settings = this.db.getSettings();
+    this.webPanels = this.db.getWebPanels();
     this.workspaces = this.isIncognito
       ? [
           {
@@ -160,6 +216,15 @@ export class TabManager {
     this.onChanged();
   }
 
+  public syncWebPanelsFromDb(): void {
+    this.webPanels = this.db.getWebPanels();
+    if (this.activeWebPanelId && !this.webPanels.some((p) => p.id === this.activeWebPanelId)) {
+      this.activeWebPanelId = null;
+      this.onLayoutNeeded();
+    }
+    this.onChanged();
+  }
+
   public updateSettings(patch: Partial<BrowserSettings>): BrowserSettings {
     this.settings = { ...this.settings, ...patch };
     this.db.saveSettings(this.settings);
@@ -176,8 +241,32 @@ export class TabManager {
     return this.getWorkspacePartition(this.activeWorkspaceId);
   }
 
+  public getAllInternalViews(): WebContentsView[] {
+    const out: WebContentsView[] = [];
+    for (const rec of this.liveViews.values()) {
+      if (rec.isInternal && !rec.view.webContents.isDestroyed()) {
+        out.push(rec.view);
+      }
+    }
+    for (const view of this.webPanelViews.values()) {
+      if (!view.webContents.isDestroyed() && view.webContents.getURL().startsWith('min://')) {
+        out.push(view);
+      }
+    }
+    return out;
+  }
+
+  private resolveColorMode(): 'dark' | 'light' {
+    if (this.isIncognito) return 'dark';
+    if (this.settings.colorMode === 'light') return 'light';
+    if (this.settings.colorMode === 'system') {
+      return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+    }
+    return 'dark';
+  }
+
   private restorePreviousSessionOrBootstrap(): void {
-    if (!this.isIncognito) {
+    if (this.restoreSessionEnabled) {
       const saved = this.db.getSession();
       if (saved && saved.tabs.length > 0) {
         if (this.workspaces.some((w) => w.id === saved.activeWorkspaceId)) {
@@ -187,14 +276,17 @@ export class TabManager {
         const now = Date.now();
         for (const st of saved.tabs) {
           const isActive = st.id === saved.activeTabId;
-          const shouldStartHibernated = !isActive && !st.url.startsWith('min://');
+          // Non-active restored tabs start hibernated (including min:// tabs) so activeRendererCount is accurate
+          const shouldStartHibernated = !isActive;
           const domain = extractHostname(st.url);
           const tab: TabState = {
             id: st.id,
-            workspaceId: st.workspaceId,
-            groupId: st.groupId ?? null,
+            workspaceId: this.workspaces.some((w) => w.id === st.workspaceId)
+              ? st.workspaceId
+              : this.activeWorkspaceId,
+            groupId: st.groupId && this.tabGroups.some((g) => g.id === st.groupId) ? st.groupId : null,
             url: st.url,
-            title: st.title || domain || 'Tab mới',
+            title: st.title || domain || (this.settings.locale === 'vi' ? 'Tab mới' : 'New Tab'),
             favicon: st.favicon,
             isPinned: st.isPinned,
             isLoading: false,
@@ -215,7 +307,8 @@ export class TabManager {
             isShieldEnabled: this.shield.isEnabledForDomain(domain),
           };
           this.tabs.push(tab);
-          if (!shouldStartHibernated && isActive) {
+          if (isActive) {
+            if (tab.scrollY > 0) this.restoringScrollTabs.add(tab.id);
             this.mountLiveView(tab);
           }
         }
@@ -231,6 +324,7 @@ export class TabManager {
           if (!this.liveViews.has(targetActive.id)) {
             targetActive.isHibernated = false;
             targetActive.hibernatedAt = null;
+            if (targetActive.scrollY > 0) this.restoringScrollTabs.add(targetActive.id);
             this.mountLiveView(targetActive);
           }
         }
@@ -248,7 +342,12 @@ export class TabManager {
 
   private createWebContentsView(url: string, workspaceId: string): LiveViewRecord {
     const isInternal = url.startsWith('min://');
-    const partition = isInternal ? 'persist:min-internal' : this.getWorkspacePartition(workspaceId);
+    // Keep Incognito internal pages isolated in the incognito partition (still with min:// protocol)
+    const partition = isInternal
+      ? this.isIncognito
+        ? this.incognitoPartition
+        : 'persist:min-internal'
+      : this.getWorkspacePartition(workspaceId);
     const preloadPath = join(this.preloadDir, isInternal ? 'internal.cjs' : 'content.cjs');
 
     const ses = session.fromPartition(partition);
@@ -257,9 +356,7 @@ export class TabManager {
       this.shield.attachToSession(ses);
       this.downloads.attachToSession(ses);
       this.permissions.attachToSession(ses);
-      if (!this.isIncognito) {
-        void this.extensions.attachToSession(ses);
-      }
+      void this.extensions.attachToSession(ses, this.isIncognito);
     }
 
     const view = new WebContentsView({
@@ -297,6 +394,139 @@ export class TabManager {
     return view;
   }
 
+  private attachSharedContextMenuAndPopups(
+    wc: Electron.WebContents,
+    options: { tabId?: string; isPeek?: boolean },
+  ): void {
+    const getTab = () => (options.tabId ? this.tabs.find((t) => t.id === options.tabId) : undefined);
+
+    wc.on('context-menu', (_e, params) => {
+      const tab = getTab();
+      const cursor = screen.getCursorScreenPoint();
+      const built = buildWebPageContextMenu(
+        {
+          x: params.x,
+          y: params.y,
+          linkURL: params.linkURL,
+          srcURL: params.srcURL,
+          mediaType: params.mediaType,
+          selectionText: params.selectionText,
+          isEditable: params.isEditable,
+          misspelledWord: params.misspelledWord,
+          dictionarySuggestions: params.dictionarySuggestions ?? [],
+          pageURL: params.pageURL || wc.getURL(),
+        },
+        {
+          locale: this.settings.locale,
+          searchEngine: this.settings.searchEngine,
+          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoForward: wc.navigationHistory.canGoForward(),
+          isBookmarked: Boolean(tab?.isBookmarked),
+          isReaderMode: Boolean(tab?.isReaderMode),
+          isDarkMode: Boolean(tab?.isDarkMode),
+          cleanUrl: (raw) => this.shield.stripUrl(raw) ?? raw,
+          onReplaceMisspelling: (word) => wc.replaceMisspelling(word),
+          onAddToDictionary: (word) => wc.session.addWordToSpellCheckerDictionary(word),
+          onOpenNewTab: (url, activate) => {
+            if (options.isPeek) this.closePeek();
+            this.createTab(url, { activate });
+          },
+          onOpenPeek: (url) => this.openPeek(url),
+          onOpenSplitView: (url) => {
+            if (options.isPeek) this.closePeek();
+            this.openUrlInSplitView(url);
+          },
+          onOpenIncognito: (url) => this.onOpenIncognitoUrl(url),
+          onCopyText: (text) => void clipboard.writeText(text),
+          onCopyImage: () => wc.copyImageAt(params.x, params.y),
+          onSaveImage: (url) => wc.downloadURL(url),
+          onVideoPip: () => void this.togglePictureInPicture(options.tabId),
+          onCut: () => wc.cut(),
+          onCopy: () => wc.copy(),
+          onPaste: () => wc.paste(),
+          onSelectAll: () => wc.selectAll(),
+          onBack: () => wc.navigationHistory.goBack(),
+          onForward: () => wc.navigationHistory.goForward(),
+          onReload: () => wc.reload(),
+          onToggleBookmark: () => {
+            const url = wc.getURL();
+            if (!url || url.startsWith('min://')) return;
+            this.db.toggleBookmark({
+              title: tab?.title || wc.getTitle() || url,
+              url,
+              favicon: tab?.favicon ?? null,
+            });
+            this.refreshBookmarkFlags();
+          },
+          onBlockElement: () => this.startElementPicker(),
+          onToggleReader: () => this.toggleReaderMode(),
+          onToggleSmartDark: () => void this.toggleSmartDarkMode(),
+          onScreenshot: (mode) => this.onCaptureScreenshot(mode),
+          onPrint: () => this.printActive(),
+          onExportPdf: () => void this.exportActivePdf(),
+          onSaveHtml: () => void this.saveActivePageHtml(),
+          onViewSource: () => this.createTab(`view-source:${wc.getURL()}`, { activate: true }),
+          onInspect: () => wc.inspectElement(params.x, params.y),
+        },
+      );
+
+      this.contextMenu.show({
+        items: built.items,
+        actions: built.actions,
+        themePreset: this.isIncognito ? 'quiet-architectural' : this.settings.themePreset,
+        colorMode: this.resolveColorMode(),
+        screenX: cursor.x,
+        screenY: cursor.y,
+      });
+    });
+
+    // Preserve OAuth / SSO window.opener popups while opening standard _blank links in tabs
+    wc.setWindowOpenHandler(({ url, disposition, features }) => {
+      const hasPopupFeatures =
+        Boolean(features && /(width=|height=|popup|toolbar=0|menubar=0)/i.test(features)) ||
+        disposition === 'new-window';
+      const isOAuthHost =
+        /accounts\.google\.com|login\.microsoftonline\.com|github\.com\/login|appleid\.apple\.com|facebook\.com\/.*oauth|discord\.com\/oauth2|auth0\.com/i.test(
+          url,
+        );
+
+      if (hasPopupFeatures || isOAuthHost || url === '' || url === 'about:blank') {
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: 540,
+            height: 680,
+            autoHideMenuBar: true,
+            backgroundColor: '#182028',
+            webPreferences: {
+              session: wc.session,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          },
+        };
+      }
+
+      if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('min://'))) {
+        const activate = disposition !== 'background-tab';
+        if (options.isPeek) this.closePeek();
+        this.createTab(url, { activate });
+      }
+      return { action: 'deny' };
+    });
+
+    // Inject adblock/YouTube scriptlets in main world so Trusted Types / CSP never block them
+    wc.on('dom-ready', () => {
+      const currentUrl = wc.getURL();
+      if (!currentUrl.startsWith('http://') && !currentUrl.startsWith('https://')) return;
+      const scriptlet = this.shield.getScriptletForUrl(currentUrl);
+      if (scriptlet) {
+        void wc.executeJavaScript(scriptlet, true).catch(() => {});
+      }
+    });
+  }
+
   private wireWebContentsEvents(tabId: string, view: WebContentsView): void {
     const wc = view.webContents;
     const getTab = () => this.tabs.find((t) => t.id === tabId);
@@ -312,7 +542,7 @@ export class TabManager {
       const tab = getTab();
       if (!tab) return;
       tab.isLoading = false;
-      tab.canGoBack = wc.navigationHistory.canGoBack();
+      tab.canGoBack = wc.navigationHistory.canGoBack() || this.virtualBackToNewTab.has(tabId);
       tab.canGoForward = wc.navigationHistory.canGoForward();
       this.onChanged();
     });
@@ -320,11 +550,19 @@ export class TabManager {
     wc.on('did-navigate', (_e, url) => {
       const tab = getTab();
       if (!tab) return;
+      if (url.startsWith('data:text/html;charset=utf-8,')) {
+        // Inline error page; keep displayed URL intact
+        tab.isLoading = false;
+        this.onChanged();
+        return;
+      }
+
       const domain = extractHostname(url);
       tab.url = url;
-      tab.canGoBack = wc.navigationHistory.canGoBack();
+      tab.canGoBack = wc.navigationHistory.canGoBack() || this.virtualBackToNewTab.has(tabId);
       tab.canGoForward = wc.navigationHistory.canGoForward();
       tab.hasFormDirty = false;
+      tab.hasActiveMediaCapture = false;
       tab.isBookmarked = this.db.isBookmarked(url);
       tab.isReaderMode = false;
       tab.isDarkMode = this.db.getSiteDarkMode(domain);
@@ -332,11 +570,17 @@ export class TabManager {
       tab.zoomFactor = this.db.getSiteZoom(domain);
       wc.setZoomFactor(tab.zoomFactor);
 
+      // Reset scroll position on normal navigations; preserve only when waking from hibernation/restore
+      if (!this.restoringScrollTabs.has(tabId)) {
+        tab.scrollY = 0;
+      }
+
+      this.vault.clearPendingSaveForTab(this.windowId, tabId);
       this.shield.resetTabStats(tabId);
       if (!url.startsWith('min://')) {
         this.shield.registerWebContents(wc.id, tabId, url);
         if (!this.isIncognito) {
-          this.db.recordVisit(url, tab.title, tab.favicon);
+          this.db.recordVisit(url, domain || url, null);
         }
       }
       this.schedulePersist();
@@ -348,7 +592,7 @@ export class TabManager {
       if (!tab) return;
       tab.url = url;
       tab.isBookmarked = this.db.isBookmarked(url);
-      tab.canGoBack = wc.navigationHistory.canGoBack();
+      tab.canGoBack = wc.navigationHistory.canGoBack() || this.virtualBackToNewTab.has(tabId);
       tab.canGoForward = wc.navigationHistory.canGoForward();
       this.shield.registerWebContents(wc.id, tabId, url);
       this.schedulePersist();
@@ -360,7 +604,7 @@ export class TabManager {
       if (!tab) return;
       tab.title = title;
       if (!tab.url.startsWith('min://') && !this.isIncognito) {
-        this.db.recordVisit(tab.url, title, tab.favicon);
+        this.db.updateHistoryMetadata(tab.url, title, undefined);
       }
       this.schedulePersist();
       this.onChanged();
@@ -371,15 +615,48 @@ export class TabManager {
       if (!tab || !favicons.length) return;
       tab.favicon = favicons[0];
       if (!tab.url.startsWith('min://') && !this.isIncognito) {
-        this.db.recordVisit(tab.url, tab.title, tab.favicon);
+        this.db.updateHistoryMetadata(tab.url, undefined, tab.favicon);
       }
       this.onChanged();
+    });
+
+    wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      // -3 = ERR_ABORTED (user cancelled or redirect)
+      if (!isMainFrame || errorCode === -3) return;
+      if (!validatedURL || validatedURL.startsWith('data:') || validatedURL.startsWith('min://')) return;
+
+      // Auto-fallback to HTTP if this failure followed an HTTPS-Only upgrade
+      const httpFallback = this.shield.tryHttpsUpgradeFallback(validatedURL);
+      if (httpFallback) {
+        void wc.loadURL(httpFallback).catch(() => {});
+        return;
+      }
+
+      const tab = getTab();
+      if (tab) {
+        tab.isLoading = false;
+        tab.url = validatedURL;
+      }
+      const errPage = buildErrorPageDataUrl(validatedURL, errorCode, errorDescription, this.settings.locale);
+      void wc.loadURL(errPage).catch(() => {});
+      this.onChanged();
+    });
+
+    wc.on('certificate-error', (_e, url, error) => {
+      const httpFallback = this.shield.tryHttpsUpgradeFallback(url);
+      if (httpFallback) {
+        void wc.loadURL(httpFallback).catch(() => {});
+        return;
+      }
+      const errPage = buildErrorPageDataUrl(url, -200, error || 'ERR_CERT_AUTHORITY_INVALID', this.settings.locale);
+      void wc.loadURL(errPage).catch(() => {});
     });
 
     wc.on('media-started-playing', () => {
       const tab = getTab();
       if (!tab) return;
       tab.isAudioPlaying = true;
+      this.lastMediaTabId = tab.id;
       this.onChanged();
     });
 
@@ -412,89 +689,17 @@ export class TabManager {
           tab.isDarkMode = true;
           void wc.executeJavaScript(buildToggleSmartDarkScript(true)).catch(() => {});
         }
-        if (tab.scrollY > 0) {
-          const y = Math.round(tab.scrollY);
-          void wc.executeJavaScript(`window.scrollTo(0, ${y});`).catch(() => {});
+        if (this.restoringScrollTabs.has(tabId)) {
+          this.restoringScrollTabs.delete(tabId);
+          if (tab.scrollY > 0) {
+            const y = Math.round(tab.scrollY);
+            void wc.executeJavaScript(`window.scrollTo(0, ${y});`).catch(() => {});
+          }
         }
       }
     });
 
-    // Custom Mica Context Menu for Web Pages (zero OS mismatch, full context intelligence)
-    wc.on('context-menu', (_e, params) => {
-      const tab = getTab();
-      const cursor = screen.getCursorScreenPoint();
-      const built = buildWebPageContextMenu(
-        {
-          x: params.x,
-          y: params.y,
-          linkURL: params.linkURL,
-          srcURL: params.srcURL,
-          mediaType: params.mediaType,
-          selectionText: params.selectionText,
-          isEditable: params.isEditable,
-          misspelledWord: params.misspelledWord,
-          dictionarySuggestions: params.dictionarySuggestions ?? [],
-          pageURL: params.pageURL || wc.getURL(),
-        },
-        {
-          locale: this.settings.locale,
-          canGoBack: wc.navigationHistory.canGoBack(),
-          canGoForward: wc.navigationHistory.canGoForward(),
-          isBookmarked: Boolean(tab?.isBookmarked),
-          isReaderMode: Boolean(tab?.isReaderMode),
-          isDarkMode: Boolean(tab?.isDarkMode),
-          cleanUrl: (raw) => this.shield.stripUrl(raw) ?? raw,
-          onReplaceMisspelling: (word) => wc.replaceMisspelling(word),
-          onAddToDictionary: (word) => wc.session.addWordToSpellCheckerDictionary(word),
-          onOpenNewTab: (url, activate) => this.createTab(url, { activate }),
-          onOpenPeek: (url) => this.openPeek(url),
-          onOpenSplitView: (url) => this.openUrlInSplitView(url),
-          onOpenIncognito: (url) => this.onOpenIncognitoUrl(url),
-          onCopyText: (text) => void clipboard.writeText(text),
-          onCopyImage: () => wc.copyImageAt(params.x, params.y),
-          onSaveImage: (url) => wc.downloadURL(url),
-          onVideoPip: () => void this.togglePictureInPicture(tabId),
-          onCut: () => wc.cut(),
-          onCopy: () => wc.copy(),
-          onPaste: () => wc.paste(),
-          onSelectAll: () => wc.selectAll(),
-          onBack: () => wc.navigationHistory.goBack(),
-          onForward: () => wc.navigationHistory.goForward(),
-          onReload: () => wc.reload(),
-          onToggleBookmark: () => {
-            if (!tab || tab.url.startsWith('min://')) return;
-            this.db.toggleBookmark({ title: tab.title, url: tab.url, favicon: tab.favicon });
-            this.refreshBookmarkFlags();
-          },
-          onBlockElement: () => this.startElementPicker(),
-          onToggleReader: () => this.toggleReaderMode(),
-          onToggleSmartDark: () => void this.toggleSmartDarkMode(),
-          onScreenshot: (mode) => this.onCaptureScreenshot(mode),
-          onPrint: () => this.printActive(),
-          onExportPdf: () => void this.exportActivePdf(),
-          onSaveHtml: () => void this.saveActivePageHtml(),
-          onViewSource: () => this.createTab(`view-source:${wc.getURL()}`, { activate: true }),
-          onInspect: () => wc.inspectElement(params.x, params.y),
-        },
-      );
-
-      this.contextMenu.show({
-        items: built.items,
-        actions: built.actions,
-        themePreset: this.isIncognito ? 'quiet-architectural' : this.settings.themePreset,
-        colorMode: this.isIncognito ? 'dark' : this.settings.colorMode === 'light' ? 'light' : 'dark',
-        screenX: cursor.x,
-        screenY: cursor.y,
-      });
-    });
-
-    wc.setWindowOpenHandler(({ url, disposition }) => {
-      if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('min://'))) {
-        const activate = disposition !== 'background-tab';
-        this.createTab(url, { activate });
-      }
-      return { action: 'deny' };
-    });
+    this.attachSharedContextMenuAndPopups(wc, { tabId });
   }
 
   private destroyLiveView(tabId: string): void {
@@ -582,6 +787,7 @@ export class TabManager {
       tab.isHibernated = false;
       tab.hibernatedAt = null;
       this.hibernatedSavedKB.delete(tab.id);
+      if (tab.scrollY > 0) this.restoringScrollTabs.add(tab.id);
       this.mountLiveView(tab);
     }
 
@@ -595,10 +801,16 @@ export class TabManager {
   }
 
   public closeTab(tabId: string): void {
-    const idx = this.tabs.findIndex((t) => t.id === tabId);
-    if (idx === -1) return;
+    const target = this.tabs.find((t) => t.id === tabId);
+    if (!target) return;
 
-    const [removed] = this.tabs.splice(idx, 1);
+    // Compute neighbor index strictly within target's workspace
+    const wsBefore = this.tabs.filter((t) => t.workspaceId === target.workspaceId);
+    const wsIdx = wsBefore.findIndex((t) => t.id === tabId);
+
+    const globalIdx = this.tabs.findIndex((t) => t.id === tabId);
+    const [removed] = this.tabs.splice(globalIdx, 1);
+
     if (!removed.url.startsWith('min://')) {
       this.closedStack.push({
         url: removed.url,
@@ -611,6 +823,10 @@ export class TabManager {
     this.destroyLiveView(tabId);
     this.shield.removeTabStats(tabId);
     this.hibernatedSavedKB.delete(tabId);
+    this.virtualBackToNewTab.delete(tabId);
+    this.restoringScrollTabs.delete(tabId);
+    this.vault.clearPendingSaveForTab(this.windowId, tabId);
+    if (this.lastMediaTabId === tabId) this.lastMediaTabId = null;
 
     if (this.splitTabId === tabId) {
       this.splitTabId = null;
@@ -618,7 +834,10 @@ export class TabManager {
 
     if (this.activeTabId === tabId) {
       const wsTabs = this.tabs.filter((t) => t.workspaceId === this.activeWorkspaceId);
-      const next = wsTabs[Math.max(0, Math.min(idx - 1, wsTabs.length - 1))] ?? this.tabs[0];
+      const next =
+        wsTabs[Math.max(0, Math.min(wsIdx, wsTabs.length - 1))] ??
+        wsTabs[Math.max(0, wsIdx - 1)] ??
+        this.tabs[0];
       if (next) {
         this.activateTab(next.id);
       } else {
@@ -629,6 +848,28 @@ export class TabManager {
 
     this.schedulePersist();
     this.onLayoutNeeded();
+    this.onChanged();
+  }
+
+  public reorderTab(tabId: string, targetTabId: string, targetGroupId?: string | null): void {
+    if (tabId === targetTabId) return;
+    const fromIdx = this.tabs.findIndex((t) => t.id === tabId);
+    const toIdx = this.tabs.findIndex((t) => t.id === targetTabId);
+    if (fromIdx === -1 || toIdx === -1) return;
+
+    const [moved] = this.tabs.splice(fromIdx, 1);
+    const insertIdx = this.tabs.findIndex((t) => t.id === targetTabId);
+    if (insertIdx === -1) {
+      this.tabs.push(moved);
+    } else {
+      this.tabs.splice(fromIdx < toIdx ? insertIdx + 1 : insertIdx, 0, moved);
+    }
+
+    if (targetGroupId !== undefined && !moved.isPinned) {
+      moved.groupId = targetGroupId;
+    }
+
+    this.schedulePersist();
     this.onChanged();
   }
 
@@ -648,22 +889,31 @@ export class TabManager {
     const tab = this.tabs.find((t) => t.id === tabId);
     if (!tab) return;
 
+    const prevWasNewTab = tab.url === 'min://newtab' || tab.url === 'min://newtab/';
     const targetUrl = resolveOmniboxInput(rawInput, this.settings.searchEngine).url;
     const targetIsInternal = targetUrl.startsWith('min://');
     const currentRecord = this.liveViews.get(tab.id);
     const domain = extractHostname(targetUrl);
+
+    if (prevWasNewTab && !targetIsInternal) {
+      this.virtualBackToNewTab.add(tab.id);
+    } else if (targetIsInternal) {
+      this.virtualBackToNewTab.delete(tab.id);
+    }
 
     tab.url = targetUrl;
     tab.isHibernated = false;
     tab.hibernatedAt = null;
     tab.scrollY = 0;
     tab.hasFormDirty = false;
+    tab.hasActiveMediaCapture = false;
     tab.lastActiveAt = Date.now();
     tab.isBookmarked = this.db.isBookmarked(targetUrl);
     tab.isReaderMode = false;
     tab.isDarkMode = this.db.getSiteDarkMode(domain);
     tab.zoomFactor = this.db.getSiteZoom(domain);
     tab.isShieldEnabled = this.shield.isEnabledForDomain(domain);
+    tab.canGoBack = this.virtualBackToNewTab.has(tab.id);
 
     if (!currentRecord || currentRecord.isInternal !== targetIsInternal) {
       this.destroyLiveView(tab.id);
@@ -688,7 +938,12 @@ export class TabManager {
   public goBack(tabId = this.activeTabId): void {
     if (!tabId) return;
     const wc = this.liveViews.get(tabId)?.view.webContents;
-    if (wc?.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+    if (wc?.navigationHistory.canGoBack()) {
+      wc.navigationHistory.goBack();
+    } else if (this.virtualBackToNewTab.has(tabId)) {
+      this.virtualBackToNewTab.delete(tabId);
+      this.navigateTab(tabId, 'min://newtab');
+    }
   }
 
   public goForward(tabId = this.activeTabId): void {
@@ -699,7 +954,15 @@ export class TabManager {
 
   public reload(tabId = this.activeTabId): void {
     if (!tabId) return;
-    this.liveViews.get(tabId)?.view.webContents.reload();
+    const tab = this.tabs.find((t) => t.id === tabId);
+    const wc = this.liveViews.get(tabId)?.view.webContents;
+    if (!wc) return;
+    // If showing an inline error page, reload the original URL instead of the data: page
+    if (tab && wc.getURL().startsWith('data:text/html;charset=utf-8,')) {
+      void wc.loadURL(tab.url).catch(() => {});
+    } else {
+      wc.reload();
+    }
   }
 
   public stop(tabId = this.activeTabId): void {
@@ -776,9 +1039,14 @@ export class TabManager {
     });
     if (res.canceled || !res.filePath) return null;
 
-    const pdfBuf = await view.webContents.printToPDF({ printBackground: true });
-    writeFileSync(res.filePath, pdfBuf);
-    return res.filePath;
+    try {
+      const pdfBuf = await view.webContents.printToPDF({ printBackground: true });
+      writeFileSync(res.filePath, pdfBuf);
+      return res.filePath;
+    } catch (err) {
+      console.warn('[TabManager] Export PDF failed:', err);
+      return null;
+    }
   }
 
   public async saveActivePageHtml(): Promise<string | null> {
@@ -793,8 +1061,13 @@ export class TabManager {
       filters: [{ name: 'HTML Complete', extensions: ['html'] }],
     });
     if (res.canceled || !res.filePath) return null;
-    await view.webContents.savePage(res.filePath, 'HTMLComplete');
-    return res.filePath;
+    try {
+      await view.webContents.savePage(res.filePath, 'HTMLComplete');
+      return res.filePath;
+    } catch (err) {
+      console.warn('[TabManager] Save HTML failed:', err);
+      return null;
+    }
   }
 
   public hasClosedTabs(): boolean {
@@ -827,7 +1100,6 @@ export class TabManager {
 
     tab.workspaceId = workspaceId;
     tab.groupId = null;
-    // Recreate live view under the destination workspace cookie partition if live
     if (this.liveViews.has(tab.id)) {
       this.destroyLiveView(tab.id);
       if (this.activeTabId === tab.id) {
@@ -878,20 +1150,34 @@ export class TabManager {
     this.deleteTabGroup(groupId);
   }
 
-  public sleepTabsInGroup(groupId: string): void {
-    for (const t of this.tabs) {
-      if (t.groupId === groupId && !t.isHibernated && t.id !== this.activeTabId && t.id !== this.splitTabId) {
-        this.hibernateTab(t.id);
-      }
-    }
+  private isEligibleForManualSleep(tab: TabState): boolean {
+    if (tab.isHibernated) return false;
+    if (tab.id === this.activeTabId || tab.id === this.splitTabId) return false;
+    if (tab.url.startsWith('min://')) return false;
+    if (this.settings.ecoProtectPinned && tab.isPinned) return false;
+    if (this.settings.ecoProtectAudio && tab.isAudioPlaying) return false;
+    if (tab.hasFormDirty || tab.hasActiveMediaCapture) return false;
+    return true;
   }
 
-  public sleepTabsInWorkspace(workspaceId: string): void {
+  public sleepTabsInGroup(groupId: string): number {
+    let count = 0;
     for (const t of this.tabs) {
-      if (t.workspaceId === workspaceId && !t.isHibernated && t.id !== this.activeTabId && t.id !== this.splitTabId) {
-        this.hibernateTab(t.id);
+      if (t.groupId === groupId && this.isEligibleForManualSleep(t)) {
+        if (this.hibernateTab(t.id)) count += 1;
       }
     }
+    return count;
+  }
+
+  public sleepTabsInWorkspace(workspaceId: string): number {
+    let count = 0;
+    for (const t of this.tabs) {
+      if (t.workspaceId === workspaceId && this.isEligibleForManualSleep(t)) {
+        if (this.hibernateTab(t.id)) count += 1;
+      }
+    }
+    return count;
   }
 
   public renameWorkspace(workspaceId: string, name: string): void {
@@ -908,17 +1194,32 @@ export class TabManager {
     const fallback = this.workspaces.find((w) => w.id !== workspaceId);
     if (!fallback) return;
 
+    // Remove orphaned tabGroups from memory (DB deleteWorkspace cleans SQLite too)
+    this.tabGroups = this.tabGroups.filter((g) => g.workspaceId !== workspaceId);
+
     for (const t of this.tabs) {
       if (t.workspaceId === workspaceId) {
         t.workspaceId = fallback.id;
         t.groupId = null;
+        if (this.liveViews.has(t.id)) {
+          this.destroyLiveView(t.id);
+          if (this.activeTabId === t.id) {
+            this.mountLiveView(t);
+          } else {
+            t.isHibernated = true;
+            t.hibernatedAt = Date.now();
+          }
+        }
       }
     }
+
     this.workspaces = this.workspaces.filter((w) => w.id !== workspaceId);
     this.db.deleteWorkspace(workspaceId);
+    this.schedulePersist();
     if (this.activeWorkspaceId === workspaceId) {
       this.switchWorkspace(fallback.id);
     } else {
+      this.onLayoutNeeded();
       this.onChanged();
     }
   }
@@ -937,6 +1238,49 @@ export class TabManager {
     if (targetUrl) {
       this.createTab(targetUrl, { activate: true });
     }
+  }
+
+  public addWebPanel(item: { title: string; url: string; icon?: WebPanelItem['icon'] }): WebPanelItem {
+    const panel: WebPanelItem = {
+      id: `panel-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      title: item.title.trim() || extractHostname(item.url),
+      url: item.url,
+      icon: item.icon ?? 'globe',
+      sortOrder: this.webPanels.length,
+    };
+    this.db.addWebPanel(panel);
+    this.webPanels = this.db.getWebPanels();
+    this.onChanged();
+    return panel;
+  }
+
+  public updateWebPanel(id: string, patch: { title?: string; url?: string; icon?: WebPanelItem['icon'] }): void {
+    this.db.updateWebPanel(id, patch);
+    this.webPanels = this.db.getWebPanels();
+    if (patch.url && this.webPanelViews.has(id)) {
+      void this.webPanelViews.get(id)!.webContents.loadURL(patch.url).catch(() => {});
+    }
+    this.onChanged();
+  }
+
+  public removeWebPanel(id: string): void {
+    const view = this.webPanelViews.get(id);
+    if (view) {
+      this.shield.unregisterWebContents(view.webContents.id);
+      try {
+        if (!view.webContents.isDestroyed()) view.webContents.close();
+      } catch {
+        // Ignore
+      }
+      this.webPanelViews.delete(id);
+    }
+    if (this.activeWebPanelId === id) {
+      this.activeWebPanelId = null;
+    }
+    this.db.removeWebPanel(id);
+    this.webPanels = this.db.getWebPanels();
+    this.onLayoutNeeded();
+    this.onChanged();
   }
 
   // ---------------- Find in Page ----------------
@@ -1005,7 +1349,7 @@ export class TabManager {
     const group: TabGroup = {
       id: `grp-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       workspaceId: this.activeWorkspaceId,
-      name: name.trim() || 'Nhóm mới',
+      name: name.trim() || (this.settings.locale === 'vi' ? 'Nhóm mới' : 'New Group'),
       color,
       collapsed: false,
     };
@@ -1082,13 +1426,7 @@ export class TabManager {
   public hibernateAllInactive(): number {
     let count = 0;
     for (const tab of this.tabs) {
-      if (
-        !tab.isHibernated &&
-        tab.id !== this.activeTabId &&
-        tab.id !== this.splitTabId &&
-        !tab.url.startsWith('min://') &&
-        !(this.settings.ecoProtectAudio && tab.isAudioPlaying)
-      ) {
+      if (this.isEligibleForManualSleep(tab)) {
         if (this.hibernateTab(tab.id)) count += 1;
       }
     }
@@ -1151,6 +1489,7 @@ export class TabManager {
     if (!url || (!url.startsWith('http://') && !url.startsWith('https://'))) return;
 
     if (this.peekView) {
+      this.shield.unregisterWebContents(this.peekView.webContents.id);
       try {
         if (!this.peekView.webContents.isDestroyed()) this.peekView.webContents.close();
       } catch {
@@ -1169,6 +1508,17 @@ export class TabManager {
     };
 
     const wc = rec.view.webContents;
+    this.shield.registerWebContents(wc.id, `peek-${this.windowId}`, url);
+    this.attachSharedContextMenuAndPopups(wc, { isPeek: true });
+
+    // Allow Esc even when focus is inside the Peek WebContentsView
+    wc.on('before-input-event', (event, input) => {
+      if (input.type === 'keyDown' && input.key === 'Escape') {
+        event.preventDefault();
+        this.closePeek();
+      }
+    });
+
     wc.on('did-start-loading', () => {
       this.peekState = { ...this.peekState, isLoading: true };
       this.onChanged();
@@ -1179,6 +1529,7 @@ export class TabManager {
     });
     wc.on('did-navigate', (_e, nextUrl) => {
       this.peekState = { ...this.peekState, url: nextUrl };
+      this.shield.registerWebContents(wc.id, `peek-${this.windowId}`, nextUrl);
       this.onChanged();
     });
     wc.on('page-title-updated', (_e, title) => {
@@ -1194,6 +1545,7 @@ export class TabManager {
   public closePeek(): void {
     if (!this.peekView && !this.peekState.open) return;
     if (this.peekView) {
+      this.shield.unregisterWebContents(this.peekView.webContents.id);
       try {
         if (!this.peekView.webContents.isDestroyed()) this.peekView.webContents.close();
       } catch {
@@ -1229,8 +1581,15 @@ export class TabManager {
     const tab = this.tabs.find((t) => t.id === this.activeTabId);
     const view = this.getActiveView();
     if (!tab || !view || tab.url.startsWith('min://')) return;
-    tab.isReaderMode = !tab.isReaderMode;
-    view.webContents.send('min:reader-toggle');
+    view.webContents.send(IPC.READER_TOGGLE, this.settings.locale);
+  }
+
+  public setReaderModeState(webContentsId: number, active: boolean): void {
+    const tabId = this.getTabIdByWebContentsId(webContentsId);
+    if (!tabId) return;
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (!tab || tab.isReaderMode === active) return;
+    tab.isReaderMode = active;
     this.onChanged();
   }
 
@@ -1298,11 +1657,16 @@ export class TabManager {
     }
   }
 
+  public dismissMediaSummary(): void {
+    this.lastMediaTabId = null;
+    this.onChanged();
+  }
+
   public startElementPicker(): void {
     const view = this.getActiveView();
     const tab = this.tabs.find((t) => t.id === this.activeTabId);
     if (!view || !tab || tab.url.startsWith('min://')) return;
-    view.webContents.send('min:picker-start');
+    view.webContents.send(IPC.PICKER_START, this.settings.locale);
   }
 
   public toggleWebPanel(panelId: string): void {
@@ -1319,6 +1683,10 @@ export class TabManager {
     this.activeWebPanelId = panelId;
     if (!this.webPanelViews.has(panelId)) {
       const rec = this.createWebContentsView(panel.url, this.activeWorkspaceId);
+      if (!rec.isInternal) {
+        this.shield.registerWebContents(rec.view.webContents.id, `panel-${panelId}`, panel.url);
+        this.attachSharedContextMenuAndPopups(rec.view.webContents, {});
+      }
       void rec.view.webContents.loadURL(panel.url).catch(() => {});
       this.webPanelViews.set(panelId, rec.view);
     }
@@ -1342,14 +1710,20 @@ export class TabManager {
     }
   }
 
-  public createWorkspace(name: string): Workspace {
-    const clean = name.trim() || 'Workspace mới';
+  public createWorkspace(
+    nameOrInput: string | { name: string; icon?: Workspace['icon']; accentColor?: string },
+  ): Workspace {
+    const rawName = typeof nameOrInput === 'string' ? nameOrInput : nameOrInput.name;
+    const icon = typeof nameOrInput === 'string' ? 'globe' : (nameOrInput.icon ?? 'globe');
+    const accentColor =
+      typeof nameOrInput === 'string' ? '#7DA6B8' : (nameOrInput.accentColor ?? '#7DA6B8');
+    const clean = rawName.trim() || (this.settings.locale === 'vi' ? 'Workspace mới' : 'New Workspace');
     const id = `ws-${Date.now()}`;
     const ws: Workspace = {
       id,
       name: clean,
-      icon: 'globe',
-      accentColor: '#7DA6B8',
+      icon,
+      accentColor,
       partition: `persist:${id}`,
       sortOrder: this.workspaces.length,
     };
@@ -1361,6 +1735,28 @@ export class TabManager {
 
   public getActiveView(): WebContentsView | null {
     return this.activeTabId ? (this.liveViews.get(this.activeTabId)?.view ?? null) : null;
+  }
+
+  /**
+   * Returns the active web view if it's a public page, or the most recently active non-internal web view
+   * (useful when triggering a screenshot directly from `min://screenshot`).
+   */
+  public getBestCaptureTarget(): { view: WebContentsView; tab: TabState } | null {
+    const activeTab = this.tabs.find((t) => t.id === this.activeTabId);
+    if (activeTab && !activeTab.url.startsWith('min://')) {
+      const v = this.liveViews.get(activeTab.id)?.view;
+      if (v) return { view: v, tab: activeTab };
+    }
+    const candidates = this.tabs
+      .filter((t) => !t.url.startsWith('min://') && this.liveViews.has(t.id))
+      .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+    if (candidates[0]) {
+      const v = this.liveViews.get(candidates[0].id)?.view;
+      if (v) return { view: v, tab: candidates[0] };
+    }
+    const fallbackView = this.getActiveView();
+    if (fallbackView && activeTab) return { view: fallbackView, tab: activeTab };
+    return null;
   }
 
   public getSplitView(): WebContentsView | null {
@@ -1403,6 +1799,13 @@ export class TabManager {
     if (!tabId) return;
     const tab = this.tabs.find((t) => t.id === tabId);
     if (tab) tab.hasFormDirty = isDirty;
+  }
+
+  public setTabMediaCapture(webContentsId: number, active: boolean): void {
+    const tabId = this.getTabIdByWebContentsId(webContentsId);
+    if (!tabId) return;
+    const tab = this.tabs.find((t) => t.id === tabId);
+    if (tab) tab.hasActiveMediaCapture = active;
   }
 
   public openDevToolsForActive(): void {
@@ -1482,7 +1885,9 @@ export class TabManager {
           resolved.kind === 'url'
             ? resolved.url
             : resolved.kind === 'bang'
-              ? `Tìm nhanh trên ${resolved.bangName}`
+              ? this.settings.locale === 'vi'
+                ? `Tìm nhanh trên ${resolved.bangName}`
+                : `Quick search on ${resolved.bangName}`
               : this.settings.locale === 'vi'
                 ? `Tìm kiếm với ${this.settings.searchEngine}`
                 : `Search with ${this.settings.searchEngine}`,
@@ -1495,7 +1900,10 @@ export class TabManager {
 
   public getSnapshot(isMaximized: boolean, isFullscreen: boolean): BrowserSnapshot {
     const activeTab = this.tabs.find((t) => t.id === this.activeTabId) ?? null;
-    const playingTab = this.tabs.find((t) => t.isAudioPlaying) ?? null;
+    const playingTab =
+      this.tabs.find((t) => t.isAudioPlaying) ??
+      (this.lastMediaTabId ? this.tabs.find((t) => t.id === this.lastMediaTabId && !t.isHibernated) : null) ??
+      null;
 
     const media: MediaSummary | null = playingTab
       ? {
@@ -1516,6 +1924,7 @@ export class TabManager {
 
     return {
       isIncognito: this.isIncognito,
+      appVersion: app.getVersion(),
       workspaces: this.workspaces,
       activeWorkspaceId: this.activeWorkspaceId,
       tabGroups: this.tabGroups,
@@ -1532,9 +1941,9 @@ export class TabManager {
       media,
       downloads: this.downloads.list().slice(0, 20),
       activeDownloadsCount: this.downloads.getActiveCount(),
-      extensions: this.isIncognito ? [] : this.extensions.list(),
+      extensions: this.extensions.list(this.isIncognito),
       pendingPermission: this.permissions.getPending(),
-      pendingSaveCredential: this.isIncognito ? null : this.vault.getPendingSavePrompt(),
+      pendingSaveCredential: this.isIncognito ? null : this.vault.getPendingSavePrompt(this.windowId),
       findState: this.findState,
       widevine: this.widevine.getStatus(),
       bookmarksBarItems: this.settings.showBookmarksBar ? this.db.getBookmarks().slice(0, 14) : [],
@@ -1561,7 +1970,10 @@ export class TabManager {
       this.sampleMemoryMetrics();
     }, 5_000);
 
-    setTimeout(() => this.sampleMemoryMetrics(), 1500);
+    this.initialMetricsTimer = setTimeout(() => {
+      this.initialMetricsTimer = null;
+      this.sampleMemoryMetrics();
+    }, 1500);
   }
 
   private sampleMemoryMetrics(): void {
@@ -1602,7 +2014,7 @@ export class TabManager {
   }
 
   private schedulePersist(): void {
-    if (this.isIncognito) return;
+    if (!this.restoreSessionEnabled) return;
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
@@ -1611,7 +2023,7 @@ export class TabManager {
   }
 
   public persistNow(): void {
-    if (this.isIncognito) return;
+    if (!this.restoreSessionEnabled) return;
     const persistedTabs: PersistedSessionTab[] = this.tabs.map((t, index) => ({
       id: t.id,
       workspaceId: t.workspaceId,
@@ -1635,12 +2047,14 @@ export class TabManager {
     this.closePeek();
     if (this.ecoCheckInterval) clearInterval(this.ecoCheckInterval);
     if (this.metricsInterval) clearInterval(this.metricsInterval);
+    if (this.initialMetricsTimer) clearTimeout(this.initialMetricsTimer);
     if (this.persistTimer) clearTimeout(this.persistTimer);
     this.persistNow();
     for (const tabId of [...this.liveViews.keys()]) {
       this.destroyLiveView(tabId);
     }
     for (const view of this.webPanelViews.values()) {
+      this.shield.unregisterWebContents(view.webContents.id);
       try {
         if (!view.webContents.isDestroyed()) view.webContents.close();
       } catch {
@@ -1650,3 +2064,5 @@ export class TabManager {
     this.webPanelViews.clear();
   }
 }
+
+export type { BrowserWindow };

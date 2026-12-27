@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { net, protocol, session, type Session } from 'electron';
 
@@ -31,6 +31,39 @@ export function registerMinSchemePrivileges(): void {
   ]);
 }
 
+/**
+ * Safely resolves a `min://` asset pathname strictly within `rendererOutDir`.
+ * Returns `null` if the path attempts directory traversal or escapes the root directory.
+ */
+export function resolveMinResourcePath(rendererOutDir: string, pathname: string): string | null {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return null;
+  }
+
+  if (decoded.includes('\0') || decoded.includes('\\')) {
+    return null;
+  }
+
+  const trimmed = decoded.replace(/^\/+/, '');
+  if (!trimmed) return null;
+
+  const segments = trimmed.split('/');
+  if (segments.some((s) => s === '..' || s === '.' || /^[a-zA-Z]:/.test(s))) {
+    return null;
+  }
+
+  const rootAbs = resolve(rendererOutDir);
+  const candidate = resolve(rootAbs, trimmed);
+  if (candidate !== rootAbs && !candidate.startsWith(rootAbs + sep)) {
+    return null;
+  }
+
+  return candidate;
+}
+
 export function attachMinProtocolToSession(targetSession: Session, rendererOutDir: string): void {
   if (registeredSessions.has(targetSession)) return;
   registeredSessions.add(targetSession);
@@ -48,6 +81,10 @@ export function attachMinProtocolToSession(targetSession: Session, rendererOutDi
           const page = ALLOWED_PAGES.has(host) ? host : 'newtab';
           return net.fetch(`${devServerUrl}/${page}.html`);
         }
+        // Validate pathname even in dev mode to prevent traversal against dev server
+        if (!resolveMinResourcePath(rendererOutDir, pathname)) {
+          return new Response('Forbidden', { status: 403 });
+        }
         return net.fetch(`${devServerUrl}${pathname}`);
       }
 
@@ -57,14 +94,15 @@ export function attachMinProtocolToSession(targetSession: Session, rendererOutDi
         return net.fetch(pathToFileURL(htmlPath).toString());
       }
 
-      const relPath = pathname.replace(/^\/+/, '');
-      const filePath = join(rendererOutDir, relPath);
+      const filePath = resolveMinResourcePath(rendererOutDir, pathname);
+      if (!filePath) {
+        return new Response('Forbidden', { status: 403 });
+      }
       if (existsSync(filePath)) {
         return net.fetch(pathToFileURL(filePath).toString());
       }
 
-      const fallbackHtml = join(rendererOutDir, 'newtab.html');
-      return net.fetch(pathToFileURL(fallbackHtml).toString());
+      return new Response('MinBrowser internal resource not found', { status: 404 });
     } catch {
       return new Response('MinBrowser internal resource not found', { status: 404 });
     }

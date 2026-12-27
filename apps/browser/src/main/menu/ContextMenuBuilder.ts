@@ -1,12 +1,17 @@
 import {
+  buildSearchUrl,
   getDict,
+  GROUP_COLOR_SWATCHES,
   type ContextMenuItemDescriptor,
   type Locale,
+  type SearchEngineId,
   type TabGroup,
   type TabState,
   type WebPanelItem,
   type Workspace,
 } from '@minbrowser/shared';
+
+export { GROUP_COLOR_SWATCHES };
 
 export interface BuiltMenu {
   items: ContextMenuItemDescriptor[];
@@ -28,6 +33,7 @@ export interface WebContextParams {
 
 export interface WebContextCallbacks {
   locale: Locale;
+  searchEngine?: SearchEngineId;
   canGoBack: boolean;
   canGoForward: boolean;
   isBookmarked: boolean;
@@ -140,7 +146,7 @@ export function buildWebPageContextMenu(params: WebContextParams, cb: WebContext
     addItem({ id: 'sel-copy', label: cm.copy, shortcut: 'Ctrl+C', icon: 'copy' }, cb.onCopy);
     addItem(
       { id: 'sel-search', label: `${cm.searchFor} "${shortSel}"`, icon: 'search' },
-      () => cb.onOpenNewTab(sel, true),
+      () => cb.onOpenNewTab(buildSearchUrl(sel, cb.searchEngine ?? 'google'), true),
     );
     addItem(
       { id: 'sel-translate', label: cm.translateSelection, icon: 'languages' },
@@ -345,14 +351,6 @@ export function buildWorkspaceContextMenu(opts: {
   return { items, actions };
 }
 
-export const GROUP_COLOR_SWATCHES: Array<{ name: string; color: string }> = [
-  { name: 'Glacier Slate', color: '#7DA6B8' },
-  { name: 'Nordic Sage', color: '#8FA896' },
-  { name: 'Satin Champagne', color: '#C8A97E' },
-  { name: 'Muted Rose', color: '#B88894' },
-  { name: 'Signal Amber', color: '#D97B48' },
-];
-
 export function buildTabGroupContextMenu(opts: {
   locale: Locale;
   group: TabGroup;
@@ -427,6 +425,7 @@ export function buildWebPanelContextMenu(opts: {
   onToggle: () => void;
   onReload: () => void;
   onOpenAsTab: () => void;
+  onDelete?: () => void;
 }): BuiltMenu {
   const cm = getDict(opts.locale).contextMenu;
   const items: ContextMenuItemDescriptor[] = [
@@ -439,6 +438,11 @@ export function buildWebPanelContextMenu(opts: {
     ['wp-reload', opts.onReload],
     ['wp-tab', opts.onOpenAsTab],
   ]);
+  if (opts.onDelete) {
+    items.push({ id: 'wp-sep', type: 'separator' });
+    items.push({ id: 'wp-del', label: cm.deletePanel, icon: 'trash', danger: true });
+    actions.set('wp-del', opts.onDelete);
+  }
   return { items, actions };
 }
 
@@ -447,22 +451,34 @@ export function buildOmniboxContextMenu(opts: {
   hasUrl: boolean;
   clipboardText: string;
   onCopyClean: () => void;
+  onCopyRaw?: () => void;
   onPasteAndGo: () => void;
+  onFocusEdit?: () => void;
 }): BuiltMenu {
   const cm = getDict(opts.locale).contextMenu;
   const clipPreview = opts.clipboardText.trim();
   const items: ContextMenuItemDescriptor[] = [
-    { id: 'omni-copy', label: cm.copyCleanUrl, icon: 'link', disabled: !opts.hasUrl },
-    {
-      id: 'omni-paste-go',
-      label: cm.pasteAndGo,
-      icon: 'clipboard',
-      disabled: !clipPreview,
-    },
+    { id: 'omni-copy', label: cm.copyCleanUrl, shortcut: 'Ctrl+C', icon: 'link', disabled: !opts.hasUrl },
   ];
-  const actions = new Map<string, () => void>([
-    ['omni-copy', opts.onCopyClean],
-    ['omni-paste-go', opts.onPasteAndGo],
-  ]);
+  const actions = new Map<string, () => void>([['omni-copy', opts.onCopyClean]]);
+
+  if (opts.onCopyRaw) {
+    items.push({ id: 'omni-copy-raw', label: cm.copyRawUrl, icon: 'copy', disabled: !opts.hasUrl });
+    actions.set('omni-copy-raw', opts.onCopyRaw);
+  }
+  items.push({
+    id: 'omni-paste-go',
+    label: cm.pasteAndGo,
+    icon: 'clipboard',
+    disabled: !clipPreview,
+  });
+  actions.set('omni-paste-go', opts.onPasteAndGo);
+
+  if (opts.onFocusEdit) {
+    items.push({ id: 'omni-sep', type: 'separator' });
+    items.push({ id: 'omni-edit', label: cm.selectAll, shortcut: 'Ctrl+L', icon: 'edit' });
+    actions.set('omni-edit', opts.onFocusEdit);
+  }
+
   return { items, actions };
 }

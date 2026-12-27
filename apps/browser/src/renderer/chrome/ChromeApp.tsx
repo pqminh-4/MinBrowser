@@ -20,7 +20,9 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Code2,
   Columns2,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -31,15 +33,18 @@ import {
   History,
   KeyRound,
   LayoutPanelLeft,
+  Loader2,
   Lock,
   MessageCircle,
   Minus,
   Moon,
+  Music,
   PanelLeftClose,
   PanelLeftOpen,
   Pause,
   PictureInPicture2,
   Pin,
+  Play,
   Plus,
   Puzzle,
   RefreshCw,
@@ -62,6 +67,8 @@ import {
   extractHostname,
   formatDisplayUrl,
   getDict,
+  GROUP_COLOR_SWATCHES,
+  normalizeUserUrl,
   type BrowserSnapshot,
   type TabState,
   type WebPanelItem,
@@ -72,6 +79,7 @@ import { Overlays, type OverlayKind } from './Overlays';
 
 const FALLBACK_SNAPSHOT: BrowserSnapshot = {
   isIncognito: false,
+  appVersion: '0.1.0',
   workspaces: [
     { id: 'ws-work', name: 'Công việc', icon: 'briefcase', accentColor: '#7DA6B8', partition: 'persist:ws-work', sortOrder: 0 },
   ],
@@ -120,7 +128,8 @@ const FALLBACK_SNAPSHOT: BrowserSnapshot = {
   isFullscreen: false,
 };
 
-const GROUP_COLORS = ['#7DA6B8', '#9AA899', '#C8A97E', '#B88894', '#8B95B8'];
+const WORKSPACE_ICONS: Workspace['icon'][] = ['briefcase', 'user', 'sparkles', 'book', 'code', 'globe'];
+const PANEL_ICONS: WebPanelItem['icon'][] = ['globe', 'sparkles', 'message', 'send', 'music', 'file-text'];
 
 export const ChromeApp: Component = () => {
   const api = window.minBrowser!;
@@ -133,12 +142,31 @@ export const ChromeApp: Component = () => {
     id: string;
     value: string;
   } | null>(null);
+  const [newWsModalOpen, setNewWsModalOpen] = createSignal(false);
+  const [newWsName, setNewWsName] = createSignal('');
+  const [newWsIcon, setNewWsIcon] = createSignal<Workspace['icon']>('globe');
+  const [newWsColor, setNewWsColor] = createSignal(GROUP_COLOR_SWATCHES[0].color);
+
+  const [newPanelModalOpen, setNewPanelModalOpen] = createSignal(false);
+  const [newPanelTitle, setNewPanelTitle] = createSignal('');
+  const [newPanelUrl, setNewPanelUrl] = createSignal('');
+  const [newPanelIcon, setNewPanelIcon] = createSignal<WebPanelItem['icon']>('globe');
+  const [newPanelErr, setNewPanelErr] = createSignal('');
+
+  const [draggingTabId, setDraggingTabId] = createSignal<string | null>(null);
+  const [dragOverTabId, setDragOverTabId] = createSignal<string | null>(null);
+  const [dragOverGroupId, setDragOverGroupId] = createSignal<string | null>(null);
+
+  const [systemPrefersLight, setSystemPrefersLight] = createSignal(
+    window.matchMedia('(prefers-color-scheme: light)').matches,
+  );
   const [canScrollLeft, setCanScrollLeft] = createSignal(false);
   const [canScrollRight, setCanScrollRight] = createSignal(false);
 
   let findInputRef: HTMLInputElement | undefined;
   let inlineInputRef: HTMLInputElement | undefined;
   let hTabsRef: HTMLDivElement | undefined;
+  let activeDragCleanup: (() => void) | null = null;
 
   const syncHTabScroll = () => {
     const el = hTabsRef;
@@ -199,20 +227,25 @@ export const ChromeApp: Component = () => {
     const resolvedMode = snapshot().isIncognito
       ? 'dark'
       : s.colorMode === 'system'
-        ? window.matchMedia('(prefers-color-scheme: light)').matches
+        ? systemPrefersLight()
           ? 'light'
           : 'dark'
         : s.colorMode;
     document.documentElement.dataset.theme = snapshot().isIncognito ? 'quiet-architectural' : s.themePreset;
     document.documentElement.dataset.mode = resolvedMode;
+    document.documentElement.lang = s.locale;
   });
 
+  // Sync Find input focus & clear stale text when find closes on tab switch
   createEffect(() => {
-    if (snapshot().findState.open) {
+    const open = snapshot().findState.open;
+    if (open) {
       queueMicrotask(() => {
         findInputRef?.focus();
         findInputRef?.select();
       });
+    } else {
+      setFindInputValue('');
     }
   });
 
@@ -250,6 +283,10 @@ export const ChromeApp: Component = () => {
       if (initial) setSnapshot(initial);
     });
 
+    const mql = window.matchMedia('(prefers-color-scheme: light)');
+    const onThemeChange = (e: MediaQueryListEvent) => setSystemPrefersLight(e.matches);
+    mql.addEventListener('change', onThemeChange);
+
     const offState = api.onStateUpdated((next) => setSnapshot(next));
     const offOmnibox = api.onFocusOmnibox(() => {
       const url = activeTab()?.url ?? '';
@@ -275,7 +312,13 @@ export const ChromeApp: Component = () => {
 
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        if (inlinePrompt()) {
+        if (newWsModalOpen()) {
+          setNewWsModalOpen(false);
+          void api.closeOverlay();
+        } else if (newPanelModalOpen()) {
+          setNewPanelModalOpen(false);
+          void api.closeOverlay();
+        } else if (inlinePrompt()) {
           setInlinePrompt(null);
           void api.closeOverlay();
         } else if (overlay()) closeOverlay();
@@ -286,6 +329,8 @@ export const ChromeApp: Component = () => {
     window.addEventListener('keydown', onKey);
 
     onCleanup(() => {
+      activeDragCleanup?.();
+      mql.removeEventListener('change', onThemeChange);
       offState();
       offOmnibox();
       offCmd();
@@ -297,29 +342,23 @@ export const ChromeApp: Component = () => {
 
   const renderWorkspaceIcon = (icon: Workspace['icon']) => {
     switch (icon) {
-      case 'briefcase':
-        return <Briefcase size={14} />;
-      case 'user':
-        return <User size={14} />;
-      case 'sparkles':
-        return <Sparkles size={14} />;
-      default:
-        return <Globe size={14} />;
+      case 'briefcase': return <Briefcase size={14} />;
+      case 'user': return <User size={14} />;
+      case 'sparkles': return <Sparkles size={14} />;
+      case 'book': return <BookOpen size={14} />;
+      case 'code': return <Code2 size={14} />;
+      default: return <Globe size={14} />;
     }
   };
 
   const renderPanelIcon = (icon: WebPanelItem['icon']) => {
     switch (icon) {
-      case 'message':
-        return <MessageCircle size={15} />;
-      case 'send':
-        return <Send size={15} />;
-      case 'sparkles':
-        return <Sparkles size={15} />;
-      case 'file-text':
-        return <FileText size={15} />;
-      default:
-        return <Globe size={15} />;
+      case 'message': return <MessageCircle size={15} />;
+      case 'send': return <Send size={15} />;
+      case 'sparkles': return <Sparkles size={15} />;
+      case 'music': return <Music size={15} />;
+      case 'file-text': return <FileText size={15} />;
+      default: return <Globe size={15} />;
     }
   };
 
@@ -369,9 +408,103 @@ export const ChromeApp: Component = () => {
 
   const createQuickGroup = () => {
     const idx = workspaceGroups().length;
-    const color = GROUP_COLORS[idx % GROUP_COLORS.length];
+    const color = GROUP_COLOR_SWATCHES[idx % GROUP_COLOR_SWATCHES.length].color;
     const name = settings().locale === 'vi' ? `Nhóm ${idx + 1}` : `Group ${idx + 1}`;
     void api.createTabGroup(name, color, activeTab()?.id);
+  };
+
+  const openCreateWorkspaceModal = () => {
+    setNewWsName('');
+    setNewWsIcon('globe');
+    setNewWsColor(GROUP_COLOR_SWATCHES[snapshot().workspaces.length % GROUP_COLOR_SWATCHES.length].color);
+    setNewWsModalOpen(true);
+    void api.openOverlay();
+  };
+
+  const openAddPanelModal = () => {
+    setNewPanelTitle('');
+    setNewPanelUrl('');
+    setNewPanelIcon('globe');
+    setNewPanelErr('');
+    setNewPanelModalOpen(true);
+    void api.openOverlay();
+  };
+
+  const startSidebarResize = (downEvent: MouseEvent) => {
+    if (downEvent.button !== 0 || settings().sidebarCollapsed) return;
+    downEvent.preventDefault();
+    activeDragCleanup?.();
+    const startX = downEvent.clientX;
+    const startW = Math.max(196, Math.min(320, settings().sidebarWidth));
+    let rafId = 0;
+    let latestW = startW;
+
+    const onMove = (ev: MouseEvent) => {
+      latestW = Math.max(196, Math.min(320, Math.round(startW + (ev.clientX - startX))));
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          void api.updateSettings({ sidebarWidth: latestW });
+        });
+      }
+    };
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      activeDragCleanup = null;
+    };
+    const onUp = () => {
+      cleanup();
+      void api.updateSettings({ sidebarWidth: latestW });
+    };
+    activeDragCleanup = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const startSplitResize = (downEvent: MouseEvent) => {
+    if (downEvent.button !== 0) return;
+    const stage = downEvent.currentTarget instanceof HTMLElement ? downEvent.currentTarget.parentElement : null;
+    if (!stage) return;
+    downEvent.preventDefault();
+    activeDragCleanup?.();
+
+    const rect = stage.getBoundingClientRect();
+    let rafId = 0;
+    let latestRatio = snapshot().splitRatio;
+
+    const onMove = (moveEvent: MouseEvent) => {
+      latestRatio = Math.max(0.25, Math.min(0.75, (moveEvent.clientX - rect.left) / Math.max(1, rect.width)));
+      if (!rafId) {
+        rafId = requestAnimationFrame(() => {
+          rafId = 0;
+          void api.setSplitRatio(latestRatio);
+        });
+      }
+    };
+    const cleanup = () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      activeDragCleanup = null;
+    };
+    const onUp = () => {
+      cleanup();
+      void api.setSplitRatio(latestRatio);
+    };
+    activeDragCleanup = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  const handleTabDrop = (targetTab: TabState) => {
+    const srcId = draggingTabId();
+    setDraggingTabId(null);
+    setDragOverTabId(null);
+    setDragOverGroupId(null);
+    if (!srcId || srcId === targetTab.id) return;
+    void api.reorderTab(srcId, targetTab.id, targetTab.groupId);
   };
 
   const renderTabRow = (tab: TabState) => (
@@ -381,6 +514,29 @@ export const ChromeApp: Component = () => {
         active: tab.id === snapshot().activeTabId,
         split: tab.id === snapshot().splitTabId,
         hibernated: tab.isHibernated,
+        'drag-over': dragOverTabId() === tab.id,
+      }}
+      draggable={true}
+      onDragStart={(e) => {
+        setDraggingTabId(tab.id);
+        e.dataTransfer?.setData('text/plain', tab.id);
+      }}
+      onDragOver={(e) => {
+        if (!draggingTabId() || draggingTabId() === tab.id) return;
+        e.preventDefault();
+        setDragOverTabId(tab.id);
+      }}
+      onDragLeave={() => {
+        if (dragOverTabId() === tab.id) setDragOverTabId(null);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        handleTabDrop(tab);
+      }}
+      onDragEnd={() => {
+        setDraggingTabId(null);
+        setDragOverTabId(null);
+        setDragOverGroupId(null);
       }}
       onClick={() => void api.activateTab(tab.id)}
       onMouseDown={(e) => {
@@ -493,7 +649,6 @@ export const ChromeApp: Component = () => {
 
   const renderToolbarActions = (includeQuickNav = false) => (
     <>
-      {/* Active Zoom Pill (only visible when !== 100%) */}
       <Show when={activeTab() && Math.abs((activeTab()!.zoomFactor || 1) - 1) > 0.01}>
         <button
           class="pill-btn"
@@ -504,7 +659,6 @@ export const ChromeApp: Component = () => {
         </button>
       </Show>
 
-      {/* 1-Click Reader Mode, Smart Dark Mode, Screenshot & Bookmark Star for public web pages */}
       <Show when={activeTab() && !activeTab()!.url.startsWith('min://')}>
         <button
           class="icon-btn"
@@ -543,7 +697,6 @@ export const ChromeApp: Component = () => {
         </button>
       </Show>
 
-      {/* Installed Extension Popup Shortcuts */}
       <For each={enabledPopupExtensions()}>
         {(ext) => (
           <button
@@ -642,96 +795,364 @@ export const ChromeApp: Component = () => {
 
   const renderWinControls = () => (
     <div class="win-controls">
-      <button class="win-btn" onClick={() => void api.minimizeWindow()} aria-label="Minimize">
+      <button
+        class="win-btn"
+        onClick={() => void api.minimizeWindow()}
+        aria-label={dict().toolbar.minimize}
+        title={dict().toolbar.minimize}
+      >
         <Minus size={14} />
       </button>
-      <button class="win-btn" onClick={() => void api.toggleMaximizeWindow()} aria-label="Maximize">
-        <Square size={11} />
+      <button
+        class="win-btn"
+        onClick={() => void api.toggleMaximizeWindow()}
+        aria-label={snapshot().isMaximized ? dict().toolbar.restore : dict().toolbar.maximize}
+        title={snapshot().isMaximized ? dict().toolbar.restore : dict().toolbar.maximize}
+      >
+        {snapshot().isMaximized ? <Copy size={11} /> : <Square size={11} />}
       </button>
-      <button class="win-btn close" onClick={() => void api.closeWindow()} aria-label="Close">
+      <button
+        class="win-btn close"
+        onClick={() => void api.closeWindow()}
+        aria-label={dict().toolbar.closeWindow}
+        title={dict().toolbar.closeWindow}
+      >
         <X size={15} />
       </button>
     </div>
   );
 
+  const sidebarStyle = () =>
+    settings().sidebarCollapsed
+      ? undefined
+      : { width: `${Math.max(196, Math.min(320, settings().sidebarWidth))}px` };
+
   return (
-    <div class="shell">
-      {/* Top Window Chrome: Vertical (1-row) vs Horizontal (2-row Chrome/Edge layout) */}
-      <Show
-        when={settings().layoutMode === 'horizontal'}
-        fallback={
-          <header class="topbar">
-            <div class="topbar-left no-drag">
-              <div class="brand-inline">
-                <BrandMark size={16} />
-                <span>{dict().appName}</span>
+    <div class="shell" classList={{ fullscreen: snapshot().isFullscreen }}>
+      <Show when={!snapshot().isFullscreen}>
+        <Show
+          when={settings().layoutMode === 'horizontal'}
+          fallback={
+            <header class="topbar">
+              <div class="topbar-left no-drag">
+                <div class="brand-inline">
+                  <BrandMark size={16} />
+                  <span>{dict().appName}</span>
+                  <Show when={snapshot().isIncognito}>
+                    <span class="incognito-pill">
+                      <EyeOff size={11} />
+                      <span>{dict().incognitoBadge}</span>
+                    </span>
+                  </Show>
+                </div>
+
+                <button
+                  class="icon-btn"
+                  disabled={!activeTab()?.canGoBack}
+                  onClick={() => void api.goBack()}
+                  title={dict().toolbar.back}
+                >
+                  <ArrowLeft size={14} />
+                </button>
+                <button
+                  class="icon-btn"
+                  disabled={!activeTab()?.canGoForward}
+                  onClick={() => void api.goForward()}
+                  title={dict().toolbar.forward}
+                >
+                  <ArrowRight size={14} />
+                </button>
+                <button
+                  class="icon-btn"
+                  onClick={() => (activeTab()?.isLoading ? void api.stop() : void api.reload())}
+                  title={activeTab()?.isLoading ? dict().toolbar.stop : dict().toolbar.reload}
+                >
+                  {activeTab()?.isLoading ? <X size={14} /> : <RefreshCw size={13} />}
+                </button>
+                <button
+                  class="icon-btn"
+                  onClick={() => void api.createTab('min://newtab')}
+                  title={`${dict().newTabButton} (Ctrl+T)`}
+                >
+                  <Plus size={15} />
+                </button>
+              </div>
+
+              <div class="topbar-omnibox-slot">{renderOmniboxPill(false)}</div>
+
+              <div class="topbar-right no-drag">
+                {renderToolbarActions(false)}
+                {renderWinControls()}
+              </div>
+            </header>
+          }
+        >
+          <div class="h-chrome-stack">
+            <div class="h-tabbar">
+              <div class="h-tabbar-left no-drag">
+                <div class="brand-compact" title={dict().appName}>
+                  <BrandMark size={15} />
+                </div>
                 <Show when={snapshot().isIncognito}>
                   <span class="incognito-pill">
                     <EyeOff size={11} />
                     <span>{dict().incognitoBadge}</span>
                   </span>
                 </Show>
+                <div class="h-ws-group">
+                  <For each={snapshot().workspaces}>
+                    {(ws) => (
+                      <button
+                        class="h-ws-btn"
+                        classList={{ active: ws.id === snapshot().activeWorkspaceId }}
+                        onClick={() => void api.switchWorkspace(ws.id)}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          void api.showContextMenu({ kind: 'workspace', workspaceId: ws.id, x: e.clientX, y: e.clientY });
+                        }}
+                        title={ws.name}
+                      >
+                        {renderWorkspaceIcon(ws.icon)}
+                        <Show when={ws.id === snapshot().activeWorkspaceId}>
+                          <span class="h-ws-indicator" style={{ background: ws.accentColor }} />
+                        </Show>
+                      </button>
+                    )}
+                  </For>
+                  <Show when={!snapshot().isIncognito}>
+                    <button
+                      class="h-ws-btn"
+                      onClick={openCreateWorkspaceModal}
+                      title={dict().sidebar.newWorkspace}
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </Show>
+                </div>
+                <span class="h-sep" />
               </div>
 
-              <button
-                class="icon-btn"
-                disabled={!activeTab()?.canGoBack}
-                onClick={() => void api.goBack()}
-                title={dict().toolbar.back}
-              >
-                <ArrowLeft size={14} />
-              </button>
-              <button
-                class="icon-btn"
-                disabled={!activeTab()?.canGoForward}
-                onClick={() => void api.goForward()}
-                title={dict().toolbar.forward}
-              >
-                <ArrowRight size={14} />
-              </button>
-              <button
-                class="icon-btn"
-                onClick={() => (activeTab()?.isLoading ? void api.stop() : void api.reload())}
-                title={activeTab()?.isLoading ? dict().toolbar.stop : dict().toolbar.reload}
-              >
-                {activeTab()?.isLoading ? <X size={14} /> : <RefreshCw size={13} />}
-              </button>
-              <button
-                class="icon-btn"
-                onClick={() => void api.createTab('min://newtab')}
-                title={`${dict().newTabButton} (Ctrl+T)`}
-              >
-                <Plus size={15} />
-              </button>
-            </div>
+              <div class="h-tabstrip-shell">
+                <Show when={canScrollLeft()}>
+                  <button
+                    class="h-scroll-btn no-drag"
+                    onClick={() => scrollHTabs(-240)}
+                    title={dict().toolbar.scrollTabsLeft}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                </Show>
 
-            <div class="topbar-omnibox-slot">{renderOmniboxPill(false)}</div>
+                <div
+                  ref={hTabsRef}
+                  class="h-tabs-strip no-drag"
+                  classList={{
+                    'fade-left': canScrollLeft(),
+                    'fade-right': canScrollRight(),
+                    dense: horizontalTabs().length >= 10,
+                  }}
+                  onScroll={syncHTabScroll}
+                  onWheel={(e) => {
+                    if (!hTabsRef) return;
+                    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                      e.preventDefault();
+                      hTabsRef.scrollLeft += e.deltaY;
+                      syncHTabScroll();
+                    }
+                  }}
+                >
+                  <For each={horizontalTabs()}>
+                    {(tab) => {
+                      const groupColor = () => (tab.groupId ? groupColorById().get(tab.groupId) : undefined);
+                      return (
+                        <div
+                          data-htab-id={tab.id}
+                          class="h-tab"
+                          classList={{
+                            active: tab.id === snapshot().activeTabId,
+                            split: tab.id === snapshot().splitTabId,
+                            hibernated: tab.isHibernated,
+                            pinned: tab.isPinned,
+                            'drag-over': dragOverTabId() === tab.id,
+                          }}
+                          draggable={true}
+                          onDragStart={(e) => {
+                            setDraggingTabId(tab.id);
+                            e.dataTransfer?.setData('text/plain', tab.id);
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggingTabId() || draggingTabId() === tab.id) return;
+                            e.preventDefault();
+                            setDragOverTabId(tab.id);
+                          }}
+                          onDragLeave={() => {
+                            if (dragOverTabId() === tab.id) setDragOverTabId(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            handleTabDrop(tab);
+                          }}
+                          onDragEnd={() => {
+                            setDraggingTabId(null);
+                            setDragOverTabId(null);
+                          }}
+                          onClick={() => void api.activateTab(tab.id)}
+                          onMouseDown={(e) => {
+                            if (e.button === 1) {
+                              e.preventDefault();
+                              void api.closeTab(tab.id);
+                            }
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            void api.showContextMenu({ kind: 'tab', tabId: tab.id, x: e.clientX, y: e.clientY });
+                          }}
+                          title={
+                            tab.isHibernated
+                              ? `${tab.title} — ${dict().sidebar.sleeping}`
+                              : tab.title
+                          }
+                        >
+                          <Show when={groupColor()}>
+                            {(color) => <span class="h-tab-group-dot" style={{ background: color() }} />}
+                          </Show>
+                          {renderFavicon(tab)}
+                          <Show when={!tab.isPinned}>
+                            <span class="tab-title">{tab.title}</span>
+                            <Show when={tab.isAudioPlaying}>
+                              <button
+                                class="tab-micro-btn always-visible"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void api.toggleMuteTab(tab.id);
+                                }}
+                                title={tab.isMuted ? dict().sidebar.unmuteTab : dict().sidebar.muteTab}
+                              >
+                                {tab.isMuted ? <VolumeX size={11} /> : <Volume2 size={11} color="var(--accent)" />}
+                              </button>
+                            </Show>
+                            <button
+                              class="tab-micro-btn h-tab-close"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void api.closeTab(tab.id);
+                              }}
+                              title={dict().sidebar.closeTab}
+                            >
+                              <X size={11} />
+                            </button>
+                          </Show>
+                        </div>
+                      );
+                    }}
+                  </For>
+                </div>
 
-            <div class="topbar-right no-drag">
-              {renderToolbarActions(false)}
-              {renderWinControls()}
-            </div>
-          </header>
-        }
-      >
-        <div class="h-chrome-stack">
-          {/* Row 1: Full-width Horizontal Tab Strip + Compact Workspaces + Window Controls */}
-          <div class="h-tabbar">
-            <div class="h-tabbar-left no-drag">
-              <div class="brand-compact" title={dict().appName}>
-                <BrandMark size={15} />
+                <Show when={canScrollRight()}>
+                  <button
+                    class="h-scroll-btn no-drag"
+                    onClick={() => scrollHTabs(240)}
+                    title={dict().toolbar.scrollTabsRight}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </Show>
+
+                <button
+                  class="icon-btn h-newtab-btn no-drag"
+                  onClick={() => void api.createTab('min://newtab')}
+                  title={`${dict().newTabButton} (Ctrl+T)`}
+                >
+                  <Plus size={14} />
+                </button>
+
+                <button
+                  class="icon-btn h-alltabs-btn no-drag"
+                  onClick={() => openOverlay('command', '')}
+                  title={dict().toolbar.searchTabs}
+                >
+                  <ChevronDown size={13} />
+                </button>
               </div>
-              <Show when={snapshot().isIncognito}>
-                <span class="incognito-pill">
-                  <EyeOff size={11} />
-                  <span>{dict().incognitoBadge}</span>
-                </span>
-              </Show>
-              <div class="h-ws-group">
+
+              <div class="h-tabbar-right no-drag">{renderWinControls()}</div>
+            </div>
+
+            <div class="h-navbar">
+              <div class="h-navbar-left no-drag">
+                <button
+                  class="icon-btn"
+                  disabled={!activeTab()?.canGoBack}
+                  onClick={() => void api.goBack()}
+                  title={dict().toolbar.back}
+                >
+                  <ArrowLeft size={14} />
+                </button>
+                <button
+                  class="icon-btn"
+                  disabled={!activeTab()?.canGoForward}
+                  onClick={() => void api.goForward()}
+                  title={dict().toolbar.forward}
+                >
+                  <ArrowRight size={14} />
+                </button>
+                <button
+                  class="icon-btn"
+                  onClick={() => (activeTab()?.isLoading ? void api.stop() : void api.reload())}
+                  title={activeTab()?.isLoading ? dict().toolbar.stop : dict().toolbar.reload}
+                >
+                  {activeTab()?.isLoading ? <X size={14} /> : <RefreshCw size={13} />}
+                </button>
+              </div>
+
+              <div class="topbar-omnibox-slot">{renderOmniboxPill(true)}</div>
+
+              <div class="h-navbar-right no-drag">{renderToolbarActions(true)}</div>
+            </div>
+          </div>
+        </Show>
+
+        {/* Main Frame Row */}
+        <div class="body-row">
+          <Show when={settings().layoutMode === 'vertical'}>
+            <aside
+              class="sidebar"
+              classList={{ collapsed: settings().sidebarCollapsed }}
+              style={sidebarStyle()}
+            >
+              <div class="sidebar-header">
+                <Show when={!settings().sidebarCollapsed}>
+                  <div class="sidebar-brand">
+                    <BrandMark size={18} />
+                    <span>{dict().brandShort}</span>
+                  </div>
+                </Show>
+                <div class="sidebar-actions">
+                  <Show when={!settings().sidebarCollapsed}>
+                    <button
+                      class="icon-btn"
+                      onClick={createQuickGroup}
+                      title={dict().sidebar.newGroup}
+                    >
+                      <FolderPlus size={14} />
+                    </button>
+                  </Show>
+                  <button
+                    class="icon-btn"
+                    onClick={toggleCollapse}
+                    title={settings().sidebarCollapsed ? dict().sidebar.expand : dict().sidebar.collapse}
+                  >
+                    {settings().sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+                  </button>
+                </div>
+              </div>
+
+              {/* Workspaces */}
+              <div class="workspace-list">
                 <For each={snapshot().workspaces}>
                   {(ws) => (
                     <button
-                      class="h-ws-btn"
+                      class="workspace-btn"
                       classList={{ active: ws.id === snapshot().activeWorkspaceId }}
                       onClick={() => void api.switchWorkspace(ws.id)}
                       onContextMenu={(e) => {
@@ -741,652 +1162,483 @@ export const ChromeApp: Component = () => {
                       title={ws.name}
                     >
                       {renderWorkspaceIcon(ws.icon)}
-                      <Show when={ws.id === snapshot().activeWorkspaceId}>
-                        <span class="h-ws-indicator" style={{ background: ws.accentColor }} />
+                      <Show when={!settings().sidebarCollapsed}>
+                        <span>{ws.name}</span>
+                        <Show when={ws.id === snapshot().activeWorkspaceId}>
+                          <span class="workspace-dot" style={{ background: ws.accentColor }} />
+                        </Show>
                       </Show>
                     </button>
                   )}
                 </For>
+
+                <Show when={!snapshot().isIncognito}>
+                  <button
+                    class="workspace-btn workspace-add-btn"
+                    onClick={openCreateWorkspaceModal}
+                    title={dict().sidebar.newWorkspace}
+                  >
+                    <Plus size={13} />
+                    <Show when={!settings().sidebarCollapsed}>
+                      <span>{dict().sidebar.newWorkspace}</span>
+                    </Show>
+                  </button>
+                </Show>
               </div>
-              <span class="h-sep" />
-            </div>
 
-            <div class="h-tabstrip-shell">
-              <Show when={canScrollLeft()}>
-                <button
-                  class="h-scroll-btn no-drag"
-                  onClick={() => scrollHTabs(-240)}
-                  title={dict().toolbar.scrollTabsLeft}
-                >
-                  <ChevronLeft size={14} />
-                </button>
-              </Show>
+              <div class="divider" />
 
-              <div
-                ref={hTabsRef}
-                class="h-tabs-strip no-drag"
-                classList={{
-                  'fade-left': canScrollLeft(),
-                  'fade-right': canScrollRight(),
-                  dense: horizontalTabs().length >= 10,
-                }}
-                onScroll={syncHTabScroll}
-                onWheel={(e) => {
-                  if (!hTabsRef) return;
-                  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                    e.preventDefault();
-                    hTabsRef.scrollLeft += e.deltaY;
-                    syncHTabScroll();
-                  }
-                }}
-              >
-                <For each={horizontalTabs()}>
-                  {(tab) => {
-                    const groupColor = () => (tab.groupId ? groupColorById().get(tab.groupId) : undefined);
-                    return (
-                      <div
-                        data-htab-id={tab.id}
-                        class="h-tab"
-                        classList={{
-                          active: tab.id === snapshot().activeTabId,
-                          split: tab.id === snapshot().splitTabId,
-                          hibernated: tab.isHibernated,
-                          pinned: tab.isPinned,
-                        }}
+              {/* Pinned Sites Grid */}
+              <Show when={!settings().sidebarCollapsed && pinnedTabs().length > 0}>
+                <div class="pinned-grid">
+                  <For each={pinnedTabs()}>
+                    {(tab) => (
+                      <button
+                        class="pinned-tile"
+                        classList={{ active: tab.id === snapshot().activeTabId }}
                         onClick={() => void api.activateTab(tab.id)}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            void api.closeTab(tab.id);
-                          }
-                        }}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           void api.showContextMenu({ kind: 'tab', tabId: tab.id, x: e.clientX, y: e.clientY });
                         }}
-                        title={
-                          tab.isHibernated
-                            ? `${tab.title} — ${dict().sidebar.sleeping}`
-                            : tab.title
-                        }
+                        title={tab.title}
                       >
-                        <Show when={groupColor()}>
-                          {(color) => <span class="h-tab-group-dot" style={{ background: color() }} />}
-                        </Show>
                         {renderFavicon(tab)}
-                        <Show when={!tab.isPinned}>
-                          <span class="tab-title">{tab.title}</span>
-                          <Show when={tab.isAudioPlaying}>
+                      </button>
+                    )}
+                  </For>
+                </div>
+              </Show>
+
+              {/* Vertical Tabs List (Grouped + Ungrouped) */}
+              <div class="tabs-section">
+                <For each={workspaceGroups()}>
+                  {(group) => {
+                    const groupTabs = createMemo(() =>
+                      workspaceTabs().filter((t) => !t.isPinned && t.groupId === group.id),
+                    );
+                    return (
+                      <div style={{ display: 'flex', 'flex-direction': 'column', gap: '3px', 'margin-bottom': '4px' }}>
+                        <Show when={!settings().sidebarCollapsed}>
+                          <div
+                            class="group-header"
+                            classList={{ 'drag-over': dragOverGroupId() === group.id }}
+                            onClick={() => void api.toggleTabGroupCollapse(group.id)}
+                            onDragOver={(e) => {
+                              if (!draggingTabId()) return;
+                              e.preventDefault();
+                              setDragOverGroupId(group.id);
+                            }}
+                            onDragLeave={() => {
+                              if (dragOverGroupId() === group.id) setDragOverGroupId(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const srcId = draggingTabId();
+                              setDraggingTabId(null);
+                              setDragOverGroupId(null);
+                              if (srcId) void api.setTabGroup(srcId, group.id);
+                            }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              void api.showContextMenu({ kind: 'tab-group', groupId: group.id, x: e.clientX, y: e.clientY });
+                            }}
+                          >
+                            {group.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                            <span class="group-dot" style={{ background: group.color }} />
+                            <span style={{ flex: 1 }}>{group.name}</span>
+                            <span class="tabular" style={{ color: 'var(--text-muted)' }}>
+                              {groupTabs().length}
+                            </span>
                             <button
-                              class="tab-micro-btn always-visible"
+                              class="tab-micro-btn"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                void api.toggleMuteTab(tab.id);
+                                void api.deleteTabGroup(group.id);
                               }}
-                              title={tab.isMuted ? dict().sidebar.unmuteTab : dict().sidebar.muteTab}
+                              title={dict().contextMenu.ungroupTabs}
                             >
-                              {tab.isMuted ? <VolumeX size={11} /> : <Volume2 size={11} color="var(--accent)" />}
+                              <X size={11} />
                             </button>
-                          </Show>
-                          <button
-                            class="tab-micro-btn h-tab-close"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void api.closeTab(tab.id);
-                            }}
-                            title={dict().sidebar.closeTab}
-                          >
-                            <X size={11} />
-                          </button>
+                          </div>
+                        </Show>
+                        <Show when={!group.collapsed || settings().sidebarCollapsed}>
+                          <For each={groupTabs()}>{(tab) => renderTabRow(tab)}</For>
                         </Show>
                       </div>
                     );
                   }}
                 </For>
+
+                <For each={ungroupedTabs()}>{(tab) => renderTabRow(tab)}</For>
+
+                <button
+                  class="new-tab-row"
+                  onClick={() => void api.createTab('min://newtab')}
+                  title={`${dict().newTabButton} (Ctrl+T)`}
+                >
+                  <Plus size={14} />
+                  <Show when={!settings().sidebarCollapsed}>
+                    <span>{dict().newTabButton}</span>
+                  </Show>
+                </button>
               </div>
 
-              <Show when={canScrollRight()}>
+              {/* Enhanced Sidebar Mini Media Controller (Play/Pause, PiP, Mute, Dismiss) */}
+              <Show when={!settings().sidebarCollapsed && snapshot().media}>
+                {(media) => (
+                  <div class="media-card">
+                    <div class="media-info" onClick={() => void api.activateTab(media().tabId)}>
+                      <div class="media-title">{media().title}</div>
+                      <div class="media-domain">
+                        {media().isPlaying ? dict().sidebar.nowPlaying : dict().sidebar.pausedMedia} · {media().domain}
+                      </div>
+                    </div>
+                    <button
+                      class="icon-btn"
+                      onClick={() => void api.toggleMediaPlayPause(media().tabId)}
+                      title={dict().sidebar.playPause}
+                    >
+                      {media().isPlaying ? <Pause size={13} /> : <Play size={13} color="var(--accent)" />}
+                    </button>
+                    <button
+                      class="icon-btn"
+                      onClick={() => void api.togglePictureInPicture(media().tabId)}
+                      title={dict().toolbar.pip}
+                    >
+                      <PictureInPicture2 size={13} />
+                    </button>
+                    <button
+                      class="icon-btn"
+                      onClick={() => void api.toggleMuteTab(media().tabId)}
+                      title={media().isMuted ? dict().sidebar.unmuteTab : dict().sidebar.muteTab}
+                    >
+                      {media().isMuted ? <VolumeX size={14} /> : <Volume2 size={14} color="var(--accent)" />}
+                    </button>
+                    <Show when={!media().isPlaying}>
+                      <button
+                        class="icon-btn"
+                        onClick={() => void api.dismissMedia()}
+                        title={dict().common.close}
+                      >
+                        <X size={12} />
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </Show>
+
+              {/* Bottom Utility Footer */}
+              <div class="sidebar-footer">
                 <button
-                  class="h-scroll-btn no-drag"
-                  onClick={() => scrollHTabs(240)}
-                  title={dict().toolbar.scrollTabsRight}
+                  class="icon-btn"
+                  onClick={() => void api.createTab('min://settings')}
+                  title={`${dict().toolbar.settings} (Ctrl+,)`}
                 >
-                  <ChevronRight size={14} />
+                  <Settings size={15} />
                 </button>
-              </Show>
-
-              <button
-                class="icon-btn h-newtab-btn no-drag"
-                onClick={() => void api.createTab('min://newtab')}
-                title={`${dict().newTabButton} (Ctrl+T)`}
-              >
-                <Plus size={14} />
-              </button>
-
-              <button
-                class="icon-btn h-alltabs-btn no-drag"
-                onClick={() => openOverlay('command', '')}
-                title={dict().toolbar.searchTabs}
-              >
-                <ChevronDown size={13} />
-              </button>
-            </div>
-
-            <div class="h-tabbar-right no-drag">{renderWinControls()}</div>
-          </div>
-
-          {/* Row 2: Navigation + Centered Address Bar + Browser Tools */}
-          <div class="h-navbar">
-            <div class="h-navbar-left no-drag">
-              <button
-                class="icon-btn"
-                disabled={!activeTab()?.canGoBack}
-                onClick={() => void api.goBack()}
-                title={dict().toolbar.back}
-              >
-                <ArrowLeft size={14} />
-              </button>
-              <button
-                class="icon-btn"
-                disabled={!activeTab()?.canGoForward}
-                onClick={() => void api.goForward()}
-                title={dict().toolbar.forward}
-              >
-                <ArrowRight size={14} />
-              </button>
-              <button
-                class="icon-btn"
-                onClick={() => (activeTab()?.isLoading ? void api.stop() : void api.reload())}
-                title={activeTab()?.isLoading ? dict().toolbar.stop : dict().toolbar.reload}
-              >
-                {activeTab()?.isLoading ? <X size={14} /> : <RefreshCw size={13} />}
-              </button>
-            </div>
-
-            <div class="topbar-omnibox-slot">{renderOmniboxPill(true)}</div>
-
-            <div class="h-navbar-right no-drag">{renderToolbarActions(true)}</div>
-          </div>
-        </div>
-      </Show>
-
-      {/* Main Frame Row */}
-      <div class="body-row">
-        <Show when={settings().layoutMode === 'vertical'}>
-          <aside class="sidebar" classList={{ collapsed: settings().sidebarCollapsed }}>
-            <div class="sidebar-header">
-              <Show when={!settings().sidebarCollapsed}>
-                <div class="sidebar-brand">
-                  <BrandMark size={18} />
-                  <span>{dict().brandShort}</span>
-                </div>
-              </Show>
-              <div class="sidebar-actions">
                 <Show when={!settings().sidebarCollapsed}>
                   <button
                     class="icon-btn"
-                    onClick={createQuickGroup}
-                    title={dict().sidebar.newGroup}
+                    onClick={() => void api.createTab('min://bookmarks')}
+                    title={`${dict().toolbar.bookmarks} (Ctrl+Shift+O)`}
                   >
-                    <FolderPlus size={14} />
+                    <Bookmark size={15} />
                   </button>
-                </Show>
-                <button
-                  class="icon-btn"
-                  onClick={toggleCollapse}
-                  title={settings().sidebarCollapsed ? dict().sidebar.expand : dict().sidebar.collapse}
-                >
-                  {settings().sidebarCollapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-                </button>
-              </div>
-            </div>
-
-            {/* Workspaces */}
-            <div class="workspace-list">
-              <For each={snapshot().workspaces}>
-                {(ws) => (
                   <button
-                    class="workspace-btn"
-                    classList={{ active: ws.id === snapshot().activeWorkspaceId }}
-                    onClick={() => void api.switchWorkspace(ws.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      void api.showContextMenu({ kind: 'workspace', workspaceId: ws.id, x: e.clientX, y: e.clientY });
-                    }}
-                    title={ws.name}
+                    class="icon-btn"
+                    onClick={() => void api.createTab('min://passwords')}
+                    title={dict().toolbar.passwords}
                   >
-                    {renderWorkspaceIcon(ws.icon)}
-                    <Show when={!settings().sidebarCollapsed}>
-                      <span>{ws.name}</span>
-                      <Show when={ws.id === snapshot().activeWorkspaceId}>
-                        <span class="workspace-dot" style={{ background: ws.accentColor }} />
-                      </Show>
+                    <KeyRound size={15} />
+                  </button>
+                  <button
+                    class="icon-btn"
+                    style={{ position: 'relative' }}
+                    onClick={() => void api.createTab('min://downloads')}
+                    title={`${dict().toolbar.downloads} (Ctrl+J)`}
+                  >
+                    <Download size={15} />
+                    <Show when={snapshot().activeDownloadsCount > 0}>
+                      <span class="dl-badge tabular">{snapshot().activeDownloadsCount}</span>
                     </Show>
                   </button>
-                )}
-              </For>
-            </div>
+                  <button
+                    class="icon-btn"
+                    onClick={() => void api.createTab('min://extensions')}
+                    title={dict().toolbar.extensions}
+                  >
+                    <Puzzle size={15} />
+                  </button>
+                  <button
+                    class="icon-btn"
+                    onClick={() => void api.createTab('min://history')}
+                    title={`${dict().toolbar.history} (Ctrl+H)`}
+                  >
+                    <History size={15} />
+                  </button>
+                  <button
+                    class="icon-btn"
+                    onClick={() => void api.openIncognitoWindow()}
+                    title={dict().toolbar.incognito}
+                  >
+                    <EyeOff size={15} />
+                  </button>
+                </Show>
+              </div>
 
-            <div class="divider" />
+              <Show when={!settings().sidebarCollapsed}>
+                <div
+                  class="sidebar-resizer"
+                  title={dict().sidebar.resizeSidebar}
+                  onMouseDown={startSidebarResize}
+                />
+              </Show>
+            </aside>
+          </Show>
 
-            {/* Pinned Sites Grid */}
-            <Show when={!settings().sidebarCollapsed && pinnedTabs().length > 0}>
-              <div class="pinned-grid">
-                <For each={pinnedTabs()}>
-                  {(tab) => (
+          {/* Viewport Column */}
+          <div
+            class="viewport-column"
+            style={{ 'margin-left': settings().layoutMode === 'horizontal' ? '8px' : '0px' }}
+          >
+            <Show when={settings().showBookmarksBar}>
+              <div class="viewport-strip bookmarks-strip">
+                <For each={snapshot().bookmarksBarItems}>
+                  {(bm) => (
                     <button
-                      class="pinned-tile"
-                      classList={{ active: tab.id === snapshot().activeTabId }}
-                      onClick={() => void api.activateTab(tab.id)}
+                      class="bm-bar-item"
+                      onClick={() => void api.navigate(bm.url)}
+                      onMouseDown={(e) => {
+                        if (e.button === 1) {
+                          e.preventDefault();
+                          void api.createTab(bm.url);
+                        }
+                      }}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        void api.showContextMenu({ kind: 'tab', tabId: tab.id, x: e.clientX, y: e.clientY });
+                        void api.showContextMenu({
+                          kind: 'bookmark',
+                          bookmarkId: bm.id,
+                          url: bm.url,
+                          title: bm.title,
+                          x: e.clientX,
+                          y: e.clientY,
+                        });
                       }}
-                      title={tab.title}
+                      title={bm.url}
                     >
-                      {renderFavicon(tab)}
+                      {bm.title}
                     </button>
                   )}
                 </For>
               </div>
             </Show>
 
-            {/* Vertical Tabs List (Grouped + Ungrouped) */}
-            <div class="tabs-section">
-              <For each={workspaceGroups()}>
-                {(group) => {
-                  const groupTabs = createMemo(() => workspaceTabs().filter((t) => !t.isPinned && t.groupId === group.id));
-                  return (
-                    <div style={{ display: 'flex', 'flex-direction': 'column', gap: '3px', 'margin-bottom': '4px' }}>
-                      <Show when={!settings().sidebarCollapsed}>
-                        <div
-                          class="group-header"
-                          onClick={() => void api.toggleTabGroupCollapse(group.id)}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            void api.showContextMenu({ kind: 'tab-group', groupId: group.id, x: e.clientX, y: e.clientY });
-                          }}
-                        >
-                          {group.collapsed ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
-                          <span class="group-dot" style={{ background: group.color }} />
-                          <span style={{ flex: 1 }}>{group.name}</span>
-                          <span class="tabular" style={{ color: 'var(--text-muted)' }}>
-                            {groupTabs().length}
-                          </span>
-                          <button
-                            class="tab-micro-btn"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void api.deleteTabGroup(group.id);
-                            }}
-                            title="Ungroup"
-                          >
-                            <X size={11} />
-                          </button>
-                        </div>
-                      </Show>
-                      <Show when={!group.collapsed || settings().sidebarCollapsed}>
-                        <For each={groupTabs()}>{(tab) => renderTabRow(tab)}</For>
-                      </Show>
-                    </div>
-                  );
-                }}
-              </For>
-
-              <For each={ungroupedTabs()}>{(tab) => renderTabRow(tab)}</For>
-
-              <button
-                class="new-tab-row"
-                onClick={() => void api.createTab('min://newtab')}
-                title={`${dict().newTabButton} (Ctrl+T)`}
-              >
-                <Plus size={14} />
-                <Show when={!settings().sidebarCollapsed}>
-                  <span>{dict().newTabButton}</span>
-                </Show>
-              </button>
-            </div>
-
-            {/* Enhanced Sidebar Mini Media Controller (Play/Pause, PiP, Mute) */}
-            <Show when={!settings().sidebarCollapsed && snapshot().media}>
-              {(media) => (
-                <div class="media-card">
-                  <div class="media-info" onClick={() => void api.activateTab(media().tabId)}>
-                    <div class="media-title">{media().title}</div>
-                    <div class="media-domain">
-                      {dict().sidebar.nowPlaying} · {media().domain}
-                    </div>
-                  </div>
-                  <button
-                    class="icon-btn"
-                    onClick={() => void api.toggleMediaPlayPause(media().tabId)}
-                    title="Play / Pause"
-                  >
-                    <Pause size={13} />
-                  </button>
-                  <button
-                    class="icon-btn"
-                    onClick={() => void api.togglePictureInPicture(media().tabId)}
-                    title={dict().toolbar.pip}
-                  >
-                    <PictureInPicture2 size={13} />
-                  </button>
-                  <button
-                    class="icon-btn"
-                    onClick={() => void api.toggleMuteTab(media().tabId)}
-                    title={media().isMuted ? dict().sidebar.unmuteTab : dict().sidebar.muteTab}
-                  >
-                    {media().isMuted ? <VolumeX size={14} /> : <Volume2 size={14} color="var(--accent)" />}
-                  </button>
-                </div>
-              )}
-            </Show>
-
-            {/* Bottom Utility Footer */}
-            <div class="sidebar-footer">
-              <button
-                class="icon-btn"
-                onClick={() => void api.createTab('min://settings')}
-                title={`${dict().toolbar.settings} (Ctrl+,)`}
-              >
-                <Settings size={15} />
-              </button>
-              <Show when={!settings().sidebarCollapsed}>
-                <button
-                  class="icon-btn"
-                  onClick={() => void api.createTab('min://bookmarks')}
-                  title={`${dict().toolbar.bookmarks} (Ctrl+Shift+O)`}
-                >
-                  <Bookmark size={15} />
-                </button>
-                <button
-                  class="icon-btn"
-                  onClick={() => void api.createTab('min://passwords')}
-                  title={dict().toolbar.passwords}
-                >
-                  <KeyRound size={15} />
-                </button>
-                <button
-                  class="icon-btn"
-                  style={{ position: 'relative' }}
-                  onClick={() => void api.createTab('min://downloads')}
-                  title={`${dict().toolbar.downloads} (Ctrl+J)`}
-                >
-                  <Download size={15} />
-                  <Show when={snapshot().activeDownloadsCount > 0}>
-                    <span class="dl-badge tabular">{snapshot().activeDownloadsCount}</span>
-                  </Show>
-                </button>
-                <button
-                  class="icon-btn"
-                  onClick={() => void api.createTab('min://extensions')}
-                  title={dict().toolbar.extensions}
-                >
-                  <Puzzle size={15} />
-                </button>
-                <button
-                  class="icon-btn"
-                  onClick={() => void api.createTab('min://history')}
-                  title={`${dict().toolbar.history} (Ctrl+H)`}
-                >
-                  <History size={15} />
-                </button>
-                <button
-                  class="icon-btn"
-                  onClick={() => void api.openIncognitoWindow()}
-                  title={dict().toolbar.incognito}
-                >
-                  <EyeOff size={15} />
-                </button>
-              </Show>
-            </div>
-          </aside>
-        </Show>
-
-        {/* Viewport Column: Bookmarks Strip + Find Strip + Permission Strip + Live WebContentsView Stage */}
-        <div
-          class="viewport-column"
-          style={{ 'margin-left': settings().layoutMode === 'horizontal' ? '8px' : '0px' }}
-        >
-          {/* Optional Quick Bookmarks Bar */}
-          <Show when={settings().showBookmarksBar}>
-            <div class="viewport-strip bookmarks-strip">
-              <For each={snapshot().bookmarksBarItems}>
-                {(bm) => (
-                  <button
-                    class="bm-bar-item"
-                    onClick={() => void api.navigate(bm.url)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      void api.showContextMenu({
-                        kind: 'bookmark',
-                        bookmarkId: bm.id,
-                        url: bm.url,
-                        title: bm.title,
-                        x: e.clientX,
-                        y: e.clientY,
-                      });
+            <Show when={snapshot().findState.open}>
+              <div class="viewport-strip find-strip">
+                <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
+                  <Search size={14} color="var(--text-muted)" />
+                  <input
+                    ref={findInputRef}
+                    class="find-input"
+                    type="text"
+                    value={findInputValue()}
+                    placeholder={dict().find.placeholder}
+                    onInput={(e) => {
+                      const val = e.currentTarget.value;
+                      setFindInputValue(val);
+                      void api.findQuery(val, snapshot().findState.matchCase);
                     }}
-                    title={bm.url}
-                  >
-                    {bm.title}
-                  </button>
-                )}
-              </For>
-            </div>
-          </Show>
-
-          {/* Non-intrusive Find-in-Page Bar (Ctrl+F) */}
-          <Show when={snapshot().findState.open}>
-            <div class="viewport-strip find-strip">
-              <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
-                <Search size={14} color="var(--text-muted)" />
-                <input
-                  ref={findInputRef}
-                  class="find-input"
-                  type="text"
-                  value={findInputValue()}
-                  placeholder={dict().find.placeholder}
-                  onInput={(e) => {
-                    const val = e.currentTarget.value;
-                    setFindInputValue(val);
-                    void api.findQuery(val, snapshot().findState.matchCase);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      if (e.shiftKey) void api.findPrev();
-                      else void api.findNext();
-                    } else if (e.key === 'Escape') {
-                      e.preventDefault();
-                      void api.closeFind();
-                    }
-                  }}
-                />
-                <span class="tabular" style={{ 'font-size': '11.5px', color: 'var(--text-muted)', 'min-width': '48px' }}>
-                  {snapshot().findState.matches > 0
-                    ? `${snapshot().findState.activeMatchOrdinal} / ${snapshot().findState.matches}`
-                    : dict().find.noResults}
-                </span>
-              </div>
-
-              <div style={{ display: 'flex', 'align-items': 'center', gap: '4px' }}>
-                <button
-                  class="pill-btn"
-                  classList={{ active: snapshot().findState.matchCase }}
-                  onClick={() => void api.findQuery(findInputValue(), !snapshot().findState.matchCase)}
-                  title={dict().find.matchCase}
-                >
-                  Aa
-                </button>
-                <button class="icon-btn" onClick={() => void api.findPrev()} title={dict().find.prev}>
-                  <ChevronUp size={15} />
-                </button>
-                <button class="icon-btn" onClick={() => void api.findNext()} title={dict().find.next}>
-                  <ChevronDown size={15} />
-                </button>
-                <button class="icon-btn" onClick={() => void api.closeFind()} title={dict().find.close}>
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-          </Show>
-
-          {/* Non-intrusive Site Permission Request Bar */}
-          <Show when={snapshot().pendingPermission}>
-            {(perm) => (
-              <div class="viewport-strip perm-strip">
-                <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'font-size': '12.5px' }}>
-                  <Lock size={14} color="var(--accent)" />
-                  <span>
-                    <strong>{perm().domain}</strong> {dict().permissions.requestPrompt}{' '}
-                    <strong>{perm().label}</strong>
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (e.shiftKey) void api.findPrev();
+                        else void api.findNext();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        void api.closeFind();
+                      }
+                    }}
+                  />
+                  <span class="tabular" style={{ 'font-size': '11.5px', color: 'var(--text-muted)', 'min-width': '48px' }}>
+                    {snapshot().findState.matches > 0
+                      ? `${snapshot().findState.activeMatchOrdinal} / ${snapshot().findState.matches}`
+                      : dict().find.noResults}
                   </span>
                 </div>
-                <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
-                  <button
-                    class="pill-btn active"
-                    onClick={() => void api.respondPermission(perm().id, 'allow', true)}
-                  >
-                    {dict().permissions.allowAlways}
-                  </button>
-                  <button
-                    class="pill-btn"
-                    onClick={() => void api.respondPermission(perm().id, 'allow', false)}
-                  >
-                    {dict().permissions.allowOnce}
-                  </button>
-                  <button
-                    class="pill-btn"
-                    onClick={() => void api.respondPermission(perm().id, 'deny', false)}
-                  >
-                    {dict().permissions.deny}
-                  </button>
-                  <button
-                    class="pill-btn"
-                    onClick={() => void api.respondPermission(perm().id, 'deny', true)}
-                  >
-                    {dict().permissions.denyAlways}
-                  </button>
-                </div>
-              </div>
-            )}
-          </Show>
 
-          {/* Non-intrusive Save Password Strip (AES-256-GCM Vault) */}
-          <Show when={snapshot().pendingSaveCredential}>
-            {(cred) => (
-              <div class="viewport-strip perm-strip">
-                <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'font-size': '12.5px' }}>
-                  <KeyRound size={14} color="var(--accent)" />
-                  <span>
-                    {dict().vault.savePrompt} <strong>{cred().domain}</strong> ({cred().username})?
-                  </span>
-                </div>
-                <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
-                  <button
-                    class="pill-btn active"
-                    onClick={() => void api.respondSaveCredential(cred().id, true)}
-                  >
-                    {dict().vault.saveBtn}
-                  </button>
-                  <button
-                    class="pill-btn"
-                    onClick={() => void api.respondSaveCredential(cred().id, false)}
-                  >
-                    {dict().vault.neverBtn}
-                  </button>
-                </div>
-              </div>
-            )}
-          </Show>
-
-          {/* Live WebContentsView Stage + Interactive Split View Resizer */}
-          <div class="viewport-stage">
-            <Show when={snapshot().splitTabId}>
-              <div
-                class="split-divider"
-                style={{ left: `${Math.round(snapshot().splitRatio * 100)}%` }}
-                title={dict().toolbar.splitReset}
-                onDblClick={() => void api.setSplitRatio(0.5)}
-                onMouseDown={(downEvent) => {
-                  const stage = downEvent.currentTarget.parentElement;
-                  if (!stage) return;
-                  const rect = stage.getBoundingClientRect();
-                  const onMove = (moveEvent: MouseEvent) => {
-                    const ratio = (moveEvent.clientX - rect.left) / Math.max(1, rect.width);
-                    void api.setSplitRatio(Math.max(0.25, Math.min(0.75, ratio)));
-                  };
-                  const onUp = () => {
-                    window.removeEventListener('mousemove', onMove);
-                    window.removeEventListener('mouseup', onUp);
-                  };
-                  window.addEventListener('mousemove', onMove);
-                  window.addEventListener('mouseup', onUp);
-                }}
-              >
-                <div class="split-divider-bar" />
-              </div>
-            </Show>
-          </div>
-        </div>
-
-        {/* Floating Peek Preview Header & Backdrop (Native Peek WebContentsView floats below header) */}
-        <Show when={snapshot().peek.open}>
-          <div
-            class="peek-backdrop"
-            onClick={(e) => {
-              if (e.target === e.currentTarget) void api.closePeek();
-            }}
-          >
-            <div class="peek-shell" onClick={(e) => e.stopPropagation()}>
-              <div class="peek-header">
                 <div style={{ display: 'flex', 'align-items': 'center', gap: '4px' }}>
-                  <button class="icon-btn" onClick={() => void api.peekBack()} title={dict().toolbar.back}>
-                    <ArrowLeft size={14} />
+                  <button
+                    class="pill-btn"
+                    classList={{ active: snapshot().findState.matchCase }}
+                    onClick={() => void api.findQuery(findInputValue(), !snapshot().findState.matchCase)}
+                    title={dict().find.matchCase}
+                  >
+                    Aa
                   </button>
-                  <button class="icon-btn" onClick={() => void api.peekReload()} title={dict().toolbar.reload}>
-                    <RefreshCw size={13} />
+                  <button class="icon-btn" onClick={() => void api.findPrev()} title={dict().find.prev}>
+                    <ChevronUp size={15} />
                   </button>
-                </div>
-                <div class="peek-title">
-                  <strong>{snapshot().peek.title}</strong>{' '}
-                  <span style={{ color: 'var(--text-muted)' }}>· {extractHostname(snapshot().peek.url)}</span>
-                </div>
-                <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
-                  <button class="pill-btn active" onClick={() => void api.promotePeekToTab()}>
-                    <ExternalLink size={12} />
-                    <span>{dict().peek.openAsTab}</span>
+                  <button class="icon-btn" onClick={() => void api.findNext()} title={dict().find.next}>
+                    <ChevronDown size={15} />
                   </button>
-                  <button class="icon-btn" onClick={() => void api.closePeek()} title="Close (Esc)">
+                  <button class="icon-btn" onClick={() => void api.closeFind()} title={dict().find.close}>
                     <X size={15} />
                   </button>
                 </div>
               </div>
+            </Show>
+
+            <Show when={snapshot().pendingPermission}>
+              {(perm) => (
+                <div class="viewport-strip perm-strip">
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'font-size': '12.5px' }}>
+                    <Lock size={14} color="var(--accent)" />
+                    <span>
+                      <strong>{perm().domain}</strong> {dict().permissions.requestPrompt}{' '}
+                      <strong>{perm().label}</strong>
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
+                    <button
+                      class="pill-btn active"
+                      onClick={() => void api.respondPermission(perm().id, 'allow', true)}
+                    >
+                      {dict().permissions.allowAlways}
+                    </button>
+                    <button
+                      class="pill-btn"
+                      onClick={() => void api.respondPermission(perm().id, 'allow', false)}
+                    >
+                      {dict().permissions.allowOnce}
+                    </button>
+                    <button
+                      class="pill-btn"
+                      onClick={() => void api.respondPermission(perm().id, 'deny', false)}
+                    >
+                      {dict().permissions.deny}
+                    </button>
+                    <button
+                      class="pill-btn"
+                      onClick={() => void api.respondPermission(perm().id, 'deny', true)}
+                    >
+                      {dict().permissions.denyAlways}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+
+            <Show when={snapshot().pendingSaveCredential}>
+              {(cred) => (
+                <div class="viewport-strip perm-strip">
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'font-size': '12.5px' }}>
+                    <KeyRound size={14} color="var(--accent)" />
+                    <span>
+                      {dict().vault.savePrompt} <strong>{cred().domain}</strong> ({cred().username})?
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
+                    <button
+                      class="pill-btn active"
+                      onClick={() => void api.respondSaveCredential(cred().id, true)}
+                    >
+                      {dict().vault.saveBtn}
+                    </button>
+                    <button
+                      class="pill-btn"
+                      onClick={() => void api.respondSaveCredential(cred().id, false)}
+                    >
+                      {dict().vault.neverBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </Show>
+
+            {/* Live WebContentsView Stage + Interactive Split View Resizer */}
+            <div class="viewport-stage">
+              <Show when={snapshot().splitTabId}>
+                <div
+                  class="split-divider"
+                  style={{ left: `calc((100% - 12px) * ${snapshot().splitRatio} + 6px)` }}
+                  title={dict().toolbar.splitReset}
+                  onDblClick={() => void api.setSplitRatio(0.5)}
+                  onMouseDown={startSplitResize}
+                >
+                  <div class="split-divider-bar" />
+                </div>
+              </Show>
             </div>
           </div>
-        </Show>
 
-        {/* Right-edge Slim Web Panel Rail */}
-        <aside class="right-rail">
-          <For each={snapshot().webPanels}>
-            {(panel) => (
-              <button
-                class="icon-btn"
-                classList={{ active: snapshot().activeWebPanelId === panel.id }}
-                onClick={() => void api.toggleWebPanel(panel.id)}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  void api.showContextMenu({ kind: 'web-panel', panelId: panel.id, x: e.clientX, y: e.clientY });
-                }}
-                title={panel.title}
-              >
-                {renderPanelIcon(panel.icon)}
-              </button>
-            )}
-          </For>
-        </aside>
-      </div>
+          {/* Floating Peek Preview Header & Backdrop */}
+          <Show when={snapshot().peek.open}>
+            <div
+              class="peek-backdrop"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) void api.closePeek();
+              }}
+            >
+              <div class="peek-shell" onClick={(e) => e.stopPropagation()}>
+                <div class="peek-header" title={dict().peek.hint}>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '4px' }}>
+                    <button class="icon-btn" onClick={() => void api.peekBack()} title={dict().toolbar.back}>
+                      <ArrowLeft size={14} />
+                    </button>
+                    <button class="icon-btn" onClick={() => void api.peekReload()} title={dict().toolbar.reload}>
+                      <Show when={snapshot().peek.isLoading} fallback={<RefreshCw size={13} />}>
+                        <Loader2 size={13} class="spin" />
+                      </Show>
+                    </button>
+                  </div>
+                  <div class="peek-title">
+                    <strong>{snapshot().peek.title}</strong>{' '}
+                    <span style={{ color: 'var(--text-muted)' }}>· {extractHostname(snapshot().peek.url)}</span>
+                  </div>
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
+                    <button class="pill-btn active" onClick={() => void api.promotePeekToTab()}>
+                      <ExternalLink size={12} />
+                      <span>{dict().peek.openAsTab}</span>
+                    </button>
+                    <button class="icon-btn" onClick={() => void api.closePeek()} title={dict().find.close}>
+                      <X size={15} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </Show>
+
+          {/* Right-edge Slim Web Panel Rail */}
+          <aside class="right-rail">
+            <For each={snapshot().webPanels}>
+              {(panel) => (
+                <button
+                  class="icon-btn"
+                  classList={{ active: snapshot().activeWebPanelId === panel.id }}
+                  onClick={() => void api.toggleWebPanel(panel.id)}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    void api.showContextMenu({ kind: 'web-panel', panelId: panel.id, x: e.clientX, y: e.clientY });
+                  }}
+                  title={panel.title}
+                >
+                  {renderPanelIcon(panel.icon)}
+                </button>
+              )}
+            </For>
+            <button
+              class="icon-btn"
+              onClick={openAddPanelModal}
+              title={dict().sidebar.addWebPanel}
+            >
+              <Plus size={14} />
+            </button>
+          </aside>
+        </div>
+      </Show>
 
       {/* Overlays (Command Palette, Omnibox, Shield, Eco) */}
       <Overlays
@@ -1396,7 +1648,7 @@ export const ChromeApp: Component = () => {
         onClose={closeOverlay}
       />
 
-      {/* Inline Rename Dialog triggered from Right-Click Context Menu */}
+      {/* Inline Rename Dialog */}
       <Show when={inlinePrompt()}>
         {(prompt) => (
           <div
@@ -1441,15 +1693,181 @@ export const ChromeApp: Component = () => {
                     void api.closeOverlay();
                   }}
                 >
-                  {dict().newTab.cancel}
+                  {dict().common.cancel}
                 </button>
                 <button type="submit" class="primary-btn">
-                  {dict().newTab.save}
+                  {dict().common.save}
                 </button>
               </div>
             </form>
           </div>
         )}
+      </Show>
+
+      {/* Create Workspace Modal */}
+      <Show when={newWsModalOpen()}>
+        <div
+          class="overlay-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setNewWsModalOpen(false);
+              void api.closeOverlay();
+            }
+          }}
+        >
+          <form
+            class="popover-card"
+            onSubmit={(e) => {
+              e.preventDefault();
+              const clean = newWsName().trim();
+              if (!clean) return;
+              void api.createWorkspace({ name: clean, icon: newWsIcon(), accentColor: newWsColor() });
+              setNewWsModalOpen(false);
+              void api.closeOverlay();
+            }}
+          >
+            <div class="popover-title">{dict().sidebar.newWorkspace}</div>
+            <input
+              class="find-input"
+              style={{ width: '100%', height: '36px' }}
+              type="text"
+              placeholder={dict().sidebar.workspaceNamePlaceholder}
+              value={newWsName()}
+              onInput={(e) => setNewWsName(e.currentTarget.value)}
+              autofocus
+            />
+            <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap' }}>
+              <For each={WORKSPACE_ICONS}>
+                {(ic) => (
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    classList={{ active: newWsIcon() === ic }}
+                    onClick={() => setNewWsIcon(ic)}
+                  >
+                    {renderWorkspaceIcon(ic)}
+                  </button>
+                )}
+              </For>
+            </div>
+            <div style={{ display: 'flex', gap: '8px', 'align-items': 'center' }}>
+              <For each={GROUP_COLOR_SWATCHES}>
+                {(sw) => (
+                  <button
+                    type="button"
+                    class="ws-color-dot"
+                    classList={{ active: newWsColor() === sw.color }}
+                    style={{ background: sw.color }}
+                    title={sw.name}
+                    onClick={() => setNewWsColor(sw.color)}
+                  />
+                )}
+              </For>
+            </div>
+            <div style={{ display: 'flex', 'justify-content': 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                class="pill-btn"
+                onClick={() => {
+                  setNewWsModalOpen(false);
+                  void api.closeOverlay();
+                }}
+              >
+                {dict().common.cancel}
+              </button>
+              <button type="submit" class="primary-btn">
+                {dict().common.save}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Show>
+
+      {/* Add Custom Web Panel Modal */}
+      <Show when={newPanelModalOpen()}>
+        <div
+          class="overlay-backdrop"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setNewPanelModalOpen(false);
+              void api.closeOverlay();
+            }
+          }}
+        >
+          <form
+            class="popover-card"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const normalized = normalizeUserUrl(newPanelUrl(), true);
+              if (!normalized) {
+                setNewPanelErr(dict().common.invalidUrl);
+                return;
+              }
+              setNewPanelErr('');
+              await api.addWebPanel({
+                title: newPanelTitle().trim() || extractHostname(normalized),
+                url: normalized,
+                icon: newPanelIcon(),
+              });
+              setNewPanelModalOpen(false);
+              void api.closeOverlay();
+            }}
+          >
+            <div class="popover-title">{dict().sidebar.addWebPanel}</div>
+            <input
+              class="find-input"
+              style={{ width: '100%', height: '36px' }}
+              type="text"
+              placeholder={dict().sidebar.webPanelTitle}
+              value={newPanelTitle()}
+              onInput={(e) => setNewPanelTitle(e.currentTarget.value)}
+              autofocus
+            />
+            <input
+              class="find-input"
+              style={{ width: '100%', height: '36px' }}
+              type="text"
+              placeholder={dict().sidebar.webPanelUrl}
+              value={newPanelUrl()}
+              onInput={(e) => {
+                setNewPanelUrl(e.currentTarget.value);
+                setNewPanelErr('');
+              }}
+            />
+            <Show when={newPanelErr()}>
+              <div style={{ 'font-size': '11.5px', color: 'var(--status-danger)' }}>{newPanelErr()}</div>
+            </Show>
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <For each={PANEL_ICONS}>
+                {(ic) => (
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    classList={{ active: newPanelIcon() === ic }}
+                    onClick={() => setNewPanelIcon(ic)}
+                  >
+                    {renderPanelIcon(ic)}
+                  </button>
+                )}
+              </For>
+            </div>
+            <div style={{ display: 'flex', 'justify-content': 'flex-end', gap: '8px' }}>
+              <button
+                type="button"
+                class="pill-btn"
+                onClick={() => {
+                  setNewPanelModalOpen(false);
+                  void api.closeOverlay();
+                }}
+              >
+                {dict().common.cancel}
+              </button>
+              <button type="submit" class="primary-btn">
+                {dict().common.save}
+              </button>
+            </div>
+          </form>
+        </div>
       </Show>
     </div>
   );
