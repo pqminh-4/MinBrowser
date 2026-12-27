@@ -1,0 +1,59 @@
+import { describe, expect, it } from 'vitest';
+import { extractHostname, formatDisplayUrl, resolveOmniboxInput } from './url';
+
+describe('resolveOmniboxInput', () => {
+  it('resolves bare domains to https URLs', () => {
+    expect(resolveOmniboxInput('github.com')).toEqual({
+      url: 'https://github.com',
+      kind: 'url',
+    });
+    expect(resolveOmniboxInput('vnexpress.net/thoi-su')).toEqual({
+      url: 'https://vnexpress.net/thoi-su',
+      kind: 'url',
+    });
+  });
+
+  it('resolves localhost and IPv4 to http URLs', () => {
+    expect(resolveOmniboxInput('localhost:3000')).toEqual({
+      url: 'http://localhost:3000',
+      kind: 'url',
+    });
+    expect(resolveOmniboxInput('127.0.0.1:8080/health')).toEqual({
+      url: 'http://127.0.0.1:8080/health',
+      kind: 'url',
+    });
+  });
+
+  it('preserves explicit schemes and internal min:// pages', () => {
+    expect(resolveOmniboxInput('min://settings')).toEqual({
+      url: 'min://settings',
+      kind: 'url',
+    });
+    expect(resolveOmniboxInput('https://example.org/?q=1')).toEqual({
+      url: 'https://example.org/?q=1',
+      kind: 'url',
+    });
+  });
+
+  it('resolves bang shortcuts accurately', () => {
+    const res = resolveOmniboxInput('!yt lofi jazz');
+    expect(res.kind).toBe('bang');
+    expect(res.bangName).toBe('YouTube');
+    expect(res.url).toBe('https://www.youtube.com/results?search_query=lofi%20jazz');
+  });
+
+  it('falls back to configured search engine for natural queries', () => {
+    const res = resolveOmniboxInput('thời tiết hôm nay', 'duckduckgo');
+    expect(res.kind).toBe('search');
+    expect(res.url).toContain('duckduckgo.com/?q=');
+  });
+});
+
+describe('extractHostname & formatDisplayUrl', () => {
+  it('strips www and formats cleanly', () => {
+    expect(extractHostname('https://www.github.com/solidjs/solid')).toBe('github.com');
+    expect(formatDisplayUrl('min://newtab')).toBe('');
+    expect(formatDisplayUrl('https://www.linear.app/')).toBe('linear.app');
+    expect(formatDisplayUrl('https://www.linear.app/features')).toBe('linear.app/features');
+  });
+});

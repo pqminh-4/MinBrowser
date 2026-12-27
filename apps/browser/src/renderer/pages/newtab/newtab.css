@@ -1,0 +1,368 @@
+.ntp-root {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  overflow: hidden;
+  padding: 36px 24px;
+}
+
+.ntp-backdrop-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  transform: scale(1.015);
+  filter: brightness(0.68) contrast(1.04) saturate(0.84);
+  pointer-events: none;
+}
+
+:root[data-mode='light'] .ntp-backdrop-img {
+  filter: brightness(1.06) contrast(0.92) saturate(0.65);
+  opacity: 0.28;
+}
+
+.ntp-scrim {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle at 56% 42%, rgba(20, 27, 35, 0.22) 0%, rgba(14, 19, 25, 0.62) 100%),
+    linear-gradient(180deg, rgba(16, 22, 29, 0.28) 0%, rgba(15, 20, 26, 0.52) 100%);
+  pointer-events: none;
+}
+
+:root[data-mode='light'] .ntp-scrim {
+  background: radial-gradient(circle at 50% 40%, rgba(247, 249, 251, 0.45) 0%, rgba(235, 240, 244, 0.78) 100%);
+}
+
+.ntp-grain {
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 0);
+  background-size: 22px 22px;
+  pointer-events: none;
+}
+
+.ntp-content {
+  position: relative;
+  z-index: 2;
+  width: min(760px, 92vw);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 30px;
+  transform: translateY(-16px);
+}
+
+.ntp-clock-block {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.ntp-clock {
+  font-family: var(--font-clock);
+  font-size: clamp(54px, 7vw, 76px);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-primary);
+}
+
+.ntp-date {
+  font-size: 14px;
+  font-weight: 400;
+  letter-spacing: 0.015em;
+  color: var(--text-secondary);
+}
+
+/* Search / Command Input */
+.ntp-search-form {
+  width: min(560px, 100%);
+  height: 46px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 14px 0 16px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-input);
+  backdrop-filter: blur(16px);
+  border: 1px solid var(--border-strong);
+  transition: border-color 150ms var(--ease-craft), box-shadow 150ms var(--ease-craft);
+}
+
+.ntp-search-form:focus-within {
+  border-color: var(--border-accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.ntp-search-input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  outline: none;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.ntp-search-input::placeholder {
+  color: var(--text-muted);
+}
+
+.ntp-kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+}
+
+/* Curated 2x4 Speed Dial Grid */
+.ntp-dial-grid {
+  width: min(584px, 100%);
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+
+.ntp-dial-card {
+  height: 86px;
+  border-radius: var(--radius-lg);
+  background: rgba(24, 32, 40, 0.56);
+  backdrop-filter: blur(14px);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  position: relative;
+  transition: transform 160ms var(--ease-craft), background 160ms var(--ease-craft), border-color 160ms var(--ease-craft);
+}
+
+:root[data-mode='light'] .ntp-dial-card {
+  background: rgba(255, 255, 255, 0.72);
+}
+
+.ntp-dial-card:hover {
+  transform: translateY(-2px);
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+}
+
+.ntp-dial-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+}
+
+.ntp-dial-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  max-width: 90%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ntp-dial-card:hover .ntp-dial-title {
+  color: var(--text-primary);
+}
+
+.ntp-dial-del {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.ntp-dial-card:hover .ntp-dial-del {
+  opacity: 1;
+}
+
+.ntp-dial-del:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.ntp-dial-add {
+  border-style: dashed;
+  opacity: 0.62;
+}
+
+.ntp-dial-add:hover {
+  opacity: 1;
+}
+
+/* Whisper-quiet bottom-left Add Shortcut button */
+.ntp-add-corner {
+  position: absolute;
+  left: 22px;
+  bottom: 16px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(16, 22, 28, 0.28);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border-hairline);
+  transition: color 140ms ease, border-color 140ms ease, background 140ms ease;
+}
+
+.ntp-add-corner:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: rgba(16, 22, 28, 0.48);
+}
+
+:root[data-mode='light'] .ntp-add-corner {
+  background: rgba(255, 255, 255, 0.65);
+}
+
+/* Whisper-quiet bottom-right telemetry */
+.ntp-telemetry {
+  position: absolute;
+  right: 22px;
+  bottom: 16px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(16, 22, 28, 0.36);
+  backdrop-filter: blur(8px);
+  border: 1px solid var(--border-hairline);
+  transition: color 140ms ease, border-color 140ms ease;
+}
+
+:root[data-mode='light'] .ntp-telemetry {
+  background: rgba(255, 255, 255, 0.65);
+}
+
+.ntp-telemetry:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.ntp-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--accent);
+}
+
+/* Add Shortcut Mini Dialog */
+.ntp-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--bg-overlay);
+  backdrop-filter: blur(12px);
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ntp-modal {
+  width: 360px;
+  padding: 20px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ntp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.ntp-field input {
+  height: 36px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  border: 1px solid var(--border-hairline);
+  outline: none;
+  font-size: 13px;
+}
+
+.ntp-field input:focus {
+  border-color: var(--border-accent);
+}
+
+.ntp-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.btn-ghost {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.btn-ghost:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.btn-accent {
+  height: 32px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface-active);
+  border: 1px solid var(--border-accent);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}

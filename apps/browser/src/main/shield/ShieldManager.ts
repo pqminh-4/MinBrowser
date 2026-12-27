@@ -1,0 +1,521 @@
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Session } from 'electron';
+import {
+  extractHostname,
+  type BlockedItemRecord,
+  type BrowserSettings,
+  type ShieldStats,
+} from '@minbrowser/shared';
+import type { MinDatabase } from '../storage/Database';
+import {
+  BUILTIN_BASELINE_RULES,
+  COOKIE_BANNER_CSS,
+  FILTER_LIST_SOURCES,
+  YOUTUBE_SHIELD_SCRIPT,
+} from './FilterLists';
+
+interface NativeNetworkOutcome {
+  matched: boolean;
+  important: boolean;
+  redirect?: string | null;
+  filter?: string | null;
+}
+
+interface NativeCosmeticOutcome {
+  hideSelectors: string[];
+  injectedScript: string;
+  exceptions: string[];
+  generichide: boolean;
+}
+
+interface NativeEngineInstance {
+  serialize(): Buffer;
+  checkNetwork(url: string, sourceUrl: string, requestType: string): NativeNetworkOutcome;
+  getCosmeticResources(url: string): NativeCosmeticOutcome;
+  getHiddenSelectors(classes: string[], ids: string[], exceptions: string[]): string[];
+}
+
+interface NativeAdblockModule {
+  MinAdblockEngine: {
+    fromRules(rules: string[]): NativeEngineInstance;
+    fromSerialized(data: Buffer): NativeEngineInstance;
+  };
+  stripTrackingUrl(url: string): string | null | undefined;
+}
+
+const RESOURCE_TYPE_MAP: Record<string, string> = {
+  mainFrame: 'document',
+  subFrame: 'subdocument',
+  stylesheet: 'stylesheet',
+  script: 'script',
+  image: 'image',
+  font: 'font',
+  object: 'object',
+  xhr: 'xmlhttprequest',
+  ping: 'ping',
+  cspReport: 'other',
+  media: 'media',
+  webSocket: 'websocket',
+  other: 'other',
+};
+
+const JS_FALLBACK_TRACKING_PARAMS = new Set([
+  'fbclid',
+  'gclid',
+  'dclid',
+  'gbraid',
+  'wbraid',
+  'msclkid',
+  'ttclid',
+  'twclid',
+  'mc_cid',
+  'mc_eid',
+  'igshid',
+  'igsh',
+]);
+
+function jsStripTrackingUrl(rawUrl: string): string | null {
+  if (!rawUrl.includes('?')) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    let changed = false;
+    for (const key of [...parsed.searchParams.keys()]) {
+      const lower = key.toLowerCase();
+      if (lower.startsWith('utm_') || JS_FALLBACK_TRACKING_PARAMS.has(lower)) {
+        parsed.searchParams.delete(key);
+        changed = true;
+      }
+    }
+    return changed ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+export class ShieldManager {
+  private readonly cacheDir: string;
+  private readonly snapshotPath: string;
+  private readonly metaPath: string;
+  private readonly db: MinDatabase;
+  private readonly getSettings: () => BrowserSettings;
+  private readonly onStatsChanged: () => void;
+
+  private nativeMod: NativeAdblockModule | null = null;
+  private engine: NativeEngineInstance | null = null;
+  private fallbackBlockedHosts: string[] = [];
+
+  private attachedSessions = new WeakSet<Session>();
+  private webContentsToTabDomain = new Map<number, { tabId: string; domain: string }>();
+  private perTabBlocked = new Map<string, number>();
+  private perTabRecent = new Map<string, BlockedItemRecord[]>();
+
+  private totalBlocked = 0;
+  private sessionBlocked = 0;
+  private engineLoadMs = 0;
+  private ruleCount = BUILTIN_BASELINE_RULES.length;
+  private listsUpdatedAt: number | null = null;
+  private activeLists: string[] = ['Baseline (EasyList + ABPVN)'];
+  private isUpdating = false;
+  private saveCounterTimer: NodeJS.Timeout | null = null;
+
+  constructor(
+    dataDir: string,
+    db: MinDatabase,
+    getSettings: () => BrowserSettings,
+    onStatsChanged: () => void,
+  ) {
+    this.cacheDir = join(dataDir, 'shield');
+    this.snapshotPath = join(this.cacheDir, 'engine.dat');
+    this.metaPath = join(this.cacheDir, 'lists-meta.json');
+    this.db = db;
+    this.getSettings = getSettings;
+    this.onStatsChanged = onStatsChanged;
+    this.totalBlocked = db.getTotalBlockedCount();
+
+    mkdirSync(this.cacheDir, { recursive: true });
+    this.initEngine();
+  }
+
+  private initEngine(): void {
+    const start = performance.now();
+    this.loadFallbackHosts();
+
+    try {
+      // In packaged Windows builds, load directly from resources/adblock-native (zero ASAR symlink issues)
+      const packagedPath =
+        process.resourcesPath ? join(process.resourcesPath, 'adblock-native', 'index.js') : '';
+      if (packagedPath && existsSync(packagedPath)) {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        this.nativeMod = require(packagedPath) as NativeAdblockModule;
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-var-requires
+        this.nativeMod = require('@minbrowser/adblock-native') as NativeAdblockModule;
+      }
+    } catch (err) {
+      console.warn('[Shield] Native Rust addon unavailable, using JS fallback:', err);
+      this.nativeMod = null;
+      this.engineLoadMs = Math.round(performance.now() - start);
+      return;
+    }
+
+    // Fast path: deserialize FlatBuffers cache (<30ms cold start)
+    if (existsSync(this.snapshotPath)) {
+      try {
+        const buf = readFileSync(this.snapshotPath);
+        this.engine = this.nativeMod.MinAdblockEngine.fromSerialized(buf);
+        if (existsSync(this.metaPath)) {
+          const meta = JSON.parse(readFileSync(this.metaPath, 'utf-8')) as {
+            ruleCount?: number;
+            updatedAt?: number;
+            activeLists?: string[];
+          };
+          this.ruleCount = meta.ruleCount ?? BUILTIN_BASELINE_RULES.length;
+          this.listsUpdatedAt = meta.updatedAt ?? null;
+          this.activeLists = meta.activeLists ?? this.activeLists;
+        }
+        this.engineLoadMs = Math.round(performance.now() - start);
+        this.scheduleBackgroundRefreshIfStale();
+        return;
+      } catch (err) {
+        console.warn('[Shield] Corrupt engine.dat snapshot, rebuilding baseline:', err);
+      }
+    }
+
+    // Cold baseline boot (<15ms) + async community lists download
+    this.engine = this.nativeMod.MinAdblockEngine.fromRules(BUILTIN_BASELINE_RULES);
+    this.engineLoadMs = Math.round(performance.now() - start);
+    this.scheduleBackgroundRefreshIfStale();
+  }
+
+  private loadFallbackHosts(): void {
+    this.fallbackBlockedHosts = BUILTIN_BASELINE_RULES.filter((r) => r.startsWith('||') && r.endsWith('^'))
+      .map((r) => r.slice(2, -1).toLowerCase())
+      .filter((h) => !h.includes('/') && !h.includes('*'));
+  }
+
+  private scheduleBackgroundRefreshIfStale(): void {
+    const oneDayMs = 24 * 60 * 60 * 1000;
+    const isStale = !this.listsUpdatedAt || Date.now() - this.listsUpdatedAt > oneDayMs;
+    if (isStale) {
+      setTimeout(() => {
+        void this.updateFilterLists();
+      }, 4000);
+    }
+  }
+
+  public async updateFilterLists(): Promise<{ updated: boolean; ruleCount: number }> {
+    if (this.isUpdating || !this.nativeMod) {
+      return { updated: false, ruleCount: this.ruleCount };
+    }
+    this.isUpdating = true;
+
+    try {
+      const settings = this.getSettings();
+      const targetLists = FILTER_LIST_SOURCES.filter((src) => {
+        if (src.category === 'annoyances' && !settings.shieldBlockCookies) return false;
+        if (src.category === 'youtube' && !settings.shieldYoutubeScriptlets) return false;
+        return true;
+      });
+
+      const fetchedNames: string[] = ['Baseline'];
+      const collectedRules: string[] = [...BUILTIN_BASELINE_RULES];
+
+      const results = await Promise.allSettled(
+        targetLists.map(async (src) => {
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
+          try {
+            const res = await fetch(src.url, {
+              signal: controller.signal,
+              headers: { 'User-Agent': 'MinBrowser/0.1 ShieldUpdater' },
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const text = await res.text();
+            return { src, text };
+          } finally {
+            clearTimeout(timer);
+          }
+        }),
+      );
+
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          const lines = r.value.text
+            .split(/\r?\n/)
+            .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
+          collectedRules.push(...lines);
+          fetchedNames.push(r.value.src.name);
+        }
+      }
+
+      if (fetchedNames.length > 1) {
+        const t0 = performance.now();
+        const compiled = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
+        const serialized = compiled.serialize();
+        writeFileSync(this.snapshotPath, serialized);
+        this.engine = compiled;
+        this.ruleCount = collectedRules.length;
+        this.listsUpdatedAt = Date.now();
+        this.activeLists = fetchedNames;
+        this.engineLoadMs = Math.round(performance.now() - t0);
+
+        writeFileSync(
+          this.metaPath,
+          JSON.stringify(
+            {
+              ruleCount: this.ruleCount,
+              updatedAt: this.listsUpdatedAt,
+              activeLists: this.activeLists,
+            },
+            null,
+            2,
+          ),
+          'utf-8',
+        );
+        this.onStatsChanged();
+        return { updated: true, ruleCount: this.ruleCount };
+      }
+      return { updated: false, ruleCount: this.ruleCount };
+    } catch (err) {
+      console.warn('[Shield] Background filter list update error:', err);
+      return { updated: false, ruleCount: this.ruleCount };
+    } finally {
+      this.isUpdating = false;
+    }
+  }
+
+  public registerWebContents(webContentsId: number, tabId: string, url: string): void {
+    const domain = extractHostname(url);
+    this.webContentsToTabDomain.set(webContentsId, { tabId, domain });
+  }
+
+  public unregisterWebContents(webContentsId: number): void {
+    this.webContentsToTabDomain.delete(webContentsId);
+  }
+
+  public resetTabStats(tabId: string): void {
+    this.perTabBlocked.set(tabId, 0);
+    this.perTabRecent.set(tabId, []);
+  }
+
+  public removeTabStats(tabId: string): void {
+    this.perTabBlocked.delete(tabId);
+    this.perTabRecent.delete(tabId);
+  }
+
+  public isEnabledForDomain(domain: string): boolean {
+    const settings = this.getSettings();
+    if (!settings.shieldEnabled) return false;
+    if (!domain || domain.startsWith('min://')) return false;
+    const override = this.db.getShieldSiteOverride(domain);
+    return override === null ? true : override;
+  }
+
+  public toggleSiteShield(domain: string): boolean {
+    const current = this.isEnabledForDomain(domain);
+    const next = !current;
+    this.db.setShieldSiteOverride(domain, next);
+    this.onStatsChanged();
+    return next;
+  }
+
+  public getTabBlockedCount(tabId: string): number {
+    return this.perTabBlocked.get(tabId) ?? 0;
+  }
+
+  public getStats(activeTabId: string | null, activeTabUrl: string): ShieldStats {
+    const domain = extractHostname(activeTabUrl);
+    return {
+      totalBlocked: this.totalBlocked,
+      sessionBlocked: this.sessionBlocked,
+      activeTabBlocked: activeTabId ? (this.perTabBlocked.get(activeTabId) ?? 0) : 0,
+      activeTabEnabled: this.isEnabledForDomain(domain),
+      activeTabDomain: domain,
+      recentBlocked: activeTabId ? (this.perTabRecent.get(activeTabId) ?? []).slice(0, 15) : [],
+      customRulesForSite: domain && !domain.startsWith('min://') ? this.db.listCustomCosmeticRules(domain) : [],
+      engineReady: Boolean(this.engine),
+      engineBackend: this.engine ? 'rust-flatbuffers' : 'fallback-js',
+      engineLoadMs: this.engineLoadMs,
+      ruleCount: this.ruleCount,
+      listsUpdatedAt: this.listsUpdatedAt,
+      activeLists: this.activeLists,
+    };
+  }
+
+  public stripUrl(rawUrl: string): string | null {
+    if (this.nativeMod) {
+      return this.nativeMod.stripTrackingUrl(rawUrl) ?? null;
+    }
+    return jsStripTrackingUrl(rawUrl);
+  }
+
+  public attachToSession(ses: Session): void {
+    if (this.attachedSessions.has(ses)) return;
+    this.attachedSessions.add(ses);
+
+    ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, callback) => {
+      const settings = this.getSettings();
+      if (!settings.shieldEnabled) {
+        callback({ cancel: false });
+        return;
+      }
+
+      const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
+      const pageDomain =
+        details.resourceType === 'mainFrame'
+          ? extractHostname(details.url)
+          : wcInfo?.domain || extractHostname(details.referrer || details.url);
+
+      if (!this.isEnabledForDomain(pageDomain)) {
+        callback({ cancel: false });
+        return;
+      }
+
+      // 1. MainFrame URL tracker stripping & optional HTTPS upgrade
+      if (details.resourceType === 'mainFrame') {
+        let nextUrl = details.url;
+        let redirected = false;
+
+        if (settings.shieldStripUrlParams) {
+          const stripped = this.stripUrl(nextUrl);
+          if (stripped && stripped !== nextUrl) {
+            nextUrl = stripped;
+            redirected = true;
+          }
+        }
+
+        if (settings.shieldHttpsOnly && nextUrl.startsWith('http://')) {
+          const host = extractHostname(nextUrl);
+          if (host !== 'localhost' && host !== '127.0.0.1' && !host.startsWith('192.168.') && !host.startsWith('10.')) {
+            nextUrl = `https://${nextUrl.slice('http://'.length)}`;
+            redirected = true;
+          }
+        }
+
+        if (redirected) {
+          callback({ redirectURL: nextUrl });
+          return;
+        }
+
+        // Never cancel top-level navigation unless explicit malware rule (not typical ad rules)
+        callback({ cancel: false });
+        return;
+      }
+
+      // 2. Subresource Ad & Tracker matching in native Rust (<0.2ms)
+      const mappedType = RESOURCE_TYPE_MAP[details.resourceType] ?? 'other';
+      const sourceUrl = details.referrer || (wcInfo ? `https://${wcInfo.domain}/` : details.url);
+
+      const blocked = this.checkSubresource(details.url, sourceUrl, mappedType);
+      if (blocked) {
+        this.recordBlocked(wcInfo?.tabId ?? null, details.url, mappedType);
+        callback({ cancel: true });
+        return;
+      }
+
+      callback({ cancel: false });
+    });
+  }
+
+  private checkSubresource(url: string, sourceUrl: string, resourceType: string): boolean {
+    if (this.engine) {
+      const outcome = this.engine.checkNetwork(url, sourceUrl, resourceType);
+      return outcome.matched;
+    }
+
+    // Minimal host match fallback when native addon is absent
+    const targetHost = extractHostname(url).toLowerCase();
+    return this.fallbackBlockedHosts.some((h) => targetHost === h || targetHost.endsWith(`.${h}`));
+  }
+
+  private recordBlocked(tabId: string | null, url: string, resourceType: string): void {
+    this.totalBlocked += 1;
+    this.sessionBlocked += 1;
+
+    if (tabId) {
+      this.perTabBlocked.set(tabId, (this.perTabBlocked.get(tabId) ?? 0) + 1);
+      const list = this.perTabRecent.get(tabId) ?? [];
+      list.unshift({
+        url,
+        domain: extractHostname(url),
+        resourceType,
+        timestamp: Date.now(),
+      });
+      if (list.length > 30) list.length = 30;
+      this.perTabRecent.set(tabId, list);
+    }
+
+    if (!this.saveCounterTimer) {
+      this.saveCounterTimer = setTimeout(() => {
+        this.saveCounterTimer = null;
+        this.db.saveTotalBlockedCount(this.totalBlocked);
+        this.onStatsChanged();
+      }, 500);
+    }
+  }
+
+  public getCosmeticPayload(url: string): {
+    css: string;
+    script: string;
+    exceptions: string[];
+    generichide: boolean;
+  } {
+    const settings = this.getSettings();
+    const domain = extractHostname(url);
+    if (!this.isEnabledForDomain(domain)) {
+      return { css: '', script: '', exceptions: [], generichide: true };
+    }
+
+    const cssParts: string[] = [];
+    const scriptParts: string[] = [];
+    let exceptions: string[] = [];
+    let generichide = false;
+
+    if (this.engine) {
+      const res = this.engine.getCosmeticResources(url);
+      if (res.hideSelectors.length > 0) {
+        cssParts.push(`${res.hideSelectors.join(', ')} { display: none !important; }`);
+      }
+      if (res.injectedScript) {
+        scriptParts.push(res.injectedScript);
+      }
+      exceptions = res.exceptions;
+      generichide = res.generichide;
+    }
+
+    if (settings.shieldBlockCookies) {
+      cssParts.push(COOKIE_BANNER_CSS);
+    }
+
+    const customRules = this.db.listCustomCosmeticRules(domain);
+    if (customRules.length > 0) {
+      cssParts.push(`${customRules.map((r) => r.selector).join(', ')} { display: none !important; }`);
+    }
+
+    if (settings.shieldYoutubeScriptlets && (domain === 'youtube.com' || domain.endsWith('.youtube.com'))) {
+      scriptParts.push(YOUTUBE_SHIELD_SCRIPT);
+    }
+
+    return {
+      css: cssParts.join('\n'),
+      script: scriptParts.join('\n'),
+      exceptions,
+      generichide,
+    };
+  }
+
+  public getGenericHiddenSelectors(classes: string[], ids: string[], exceptions: string[]): string[] {
+    if (!this.engine || (classes.length === 0 && ids.length === 0)) return [];
+    return this.engine.getHiddenSelectors(classes, ids, exceptions);
+  }
+
+  public dispose(): void {
+    if (this.saveCounterTimer) {
+      clearTimeout(this.saveCounterTimer);
+      this.saveCounterTimer = null;
+    }
+    this.db.saveTotalBlockedCount(this.totalBlocked);
+  }
+}

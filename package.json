@@ -1,0 +1,22 @@
+{
+  "name": "minbrowser-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "description": "MinBrowser — Ultra-light personal Chromium browser with Rust Adblock & Adaptive Eco RAM engine",
+  "scripts": {
+    "dev": "pnpm --filter @minbrowser/browser dev",
+    "drm:castlabs": "powershell -ExecutionPolicy Bypass -File scripts/enable-castlabs-drm.ps1",
+    "build:native": "pnpm --filter @minbrowser/adblock-native build",
+    "build": "pnpm --filter @minbrowser/shared build && pnpm --filter @minbrowser/browser build",
+    "dist:dir": "pnpm build && pnpm --filter @minbrowser/browser dist:dir",
+    "dist:win": "pnpm build && pnpm --filter @minbrowser/browser dist:win",
+    "typecheck": "pnpm --filter @minbrowser/shared typecheck && pnpm --filter @minbrowser/browser typecheck",
+    "test:rust": "cargo test --manifest-path packages/adblock-native/Cargo.toml",
+    "test:unit": "pnpm --filter @minbrowser/shared test && pnpm --filter @minbrowser/browser test:unit",
+    "test": "pnpm test:rust && pnpm test:unit"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vitest": "^4.0.0"
+  }
+}

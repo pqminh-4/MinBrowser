@@ -1,0 +1,17 @@
+# Dependencies & builds
+node_modules/
+dist/
+out/
+release/
+target/
+*.node
+!packages/adblock-native/index.js
+!packages/adblock-native/index.d.ts
+
+# Logs & local DB
+*.log
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+Thumbs.db
