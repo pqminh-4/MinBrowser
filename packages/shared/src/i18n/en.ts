@@ -501,6 +501,7 @@ export const en: TranslationDict = {
     newTabShowTelemetry: 'Show Shield & Eco RAM metrics on New Tab',
     language: 'Display Language',
     searchEngine: 'Default Search Engine',
+    searchSuggestEnabled: 'Real-time search suggestions while typing in the address bar',
     ecoEnable: 'Auto-hibernate background tabs (Adaptive Eco)',
     ecoTimeout: 'Idle timeout before sleeping (minutes)',
     ecoProtectAudio: 'Never sleep tabs playing audio / video',

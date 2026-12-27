@@ -1521,6 +1521,14 @@ export const SettingsApp: Component = () => {
                 </div>
 
                 <div class="setting-row">
+                  <div class="setting-label">{dict().settings.searchSuggestEnabled}</div>
+                  <ToggleSwitch
+                    checked={settings().searchSuggestEnabled}
+                    onToggle={() => patch({ searchSuggestEnabled: !settings().searchSuggestEnabled })}
+                  />
+                </div>
+
+                <div class="setting-row">
                   <div style={{ 'min-width': 0 }}>
                     <div class="setting-label" style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
                       <Download size={14} color="var(--accent)" />

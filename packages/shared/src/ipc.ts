@@ -110,6 +110,7 @@ export const IPC = {
 
   // Omnibox & Overlay
   OMNIBOX_SUGGEST: 'min:omnibox-suggest',
+  OMNIBOX_SUGGEST_REMOTE: 'min:omnibox-suggest-remote',
   OVERLAY_OPEN: 'min:overlay-open',
   OVERLAY_CLOSE: 'min:overlay-close',
 

@@ -150,6 +150,7 @@ export const ChromeApp: Component = () => {
   const [snapshot, setSnapshot] = createSignal<BrowserSnapshot>(FALLBACK_SNAPSHOT);
   const [overlay, setOverlay] = createSignal<OverlayKind>(null);
   const [overlayInitialQuery, setOverlayInitialQuery] = createSignal('');
+  const [omniboxAnchor, setOmniboxAnchor] = createSignal<{ left: number; top: number; width: number } | null>(null);
   const [findInputValue, setFindInputValue] = createSignal('');
   const [aiStatusMsg, setAiStatusMsg] = createSignal('');
   const [hoveredTab, setHoveredTab] = createSignal<{ tab: TabState; x: number; y: number } | null>(null);
@@ -252,7 +253,19 @@ export const ChromeApp: Component = () => {
     snapshot().extensions.filter((e) => e.enabled && (e.popupPath || e.optionsPage)),
   );
 
+  const measureOmniboxAnchor = () => {
+    const el = document.querySelector<HTMLElement>('.topbar-omnibox');
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width) };
+  };
+
   const openOverlay = (kind: OverlayKind, seed = '') => {
+    if (kind === 'omnibox') {
+      setOmniboxAnchor(measureOmniboxAnchor());
+    } else {
+      setOmniboxAnchor(null);
+    }
     setOverlayInitialQuery(seed);
     setOverlay(kind);
     void api.openOverlay();
@@ -840,7 +853,15 @@ export const ChromeApp: Component = () => {
         {(ext) => (
           <button
             class="ext-mini-btn"
-            onClick={() => void api.openExtensionPopup(ext.id)}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              void api.openExtensionPopup(ext.id, {
+                x: Math.round(r.left),
+                y: Math.round(r.top),
+                width: Math.round(r.width),
+                height: Math.round(r.height),
+              });
+            }}
             title={ext.name}
           >
             <Show when={ext.iconDataUrl} fallback={<Puzzle size={13} color="var(--accent)" />}>
@@ -1890,6 +1911,7 @@ export const ChromeApp: Component = () => {
         kind={overlay()}
         snapshot={snapshot()}
         initialQuery={overlayInitialQuery()}
+        omniboxAnchor={omniboxAnchor()}
         onClose={closeOverlay}
         onSwitchOverlay={(next) => openOverlay(next)}
       />

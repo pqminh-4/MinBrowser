@@ -1,9 +1,56 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { extname, isAbsolute, join, resolve, sep } from 'node:path';
-import { BrowserWindow, dialog, session, shell, type Session } from 'electron';
-import type { ExtensionRecord } from '@minbrowser/shared';
+import {
+  BrowserWindow,
+  dialog,
+  screen,
+  session,
+  shell,
+  type BaseWindow,
+  type Rectangle,
+  type Session,
+} from 'electron';
+import type { ExtensionPopupAnchor, ExtensionRecord } from '@minbrowser/shared';
 import type { MinDatabase } from '../storage/Database';
 import { unpackCrxFile } from './CrxUnpacker';
+
+const MIN_POPUP_W = 300;
+const MAX_POPUP_W = 800;
+const MIN_POPUP_H = 180;
+const MAX_POPUP_H = 600;
+const DEFAULT_POPUP_W = 380;
+const DEFAULT_POPUP_H = 480;
+
+/**
+ * Computes screen bounds for an extension dropdown anchored directly below the clicked toolbar button,
+ * right-aligned to the icon and strictly clamped inside the display's `workArea`.
+ */
+export function computeAnchoredPopupBounds(
+  anchorScreen: Rectangle,
+  popupWidth: number,
+  popupHeight: number,
+  workArea: Rectangle,
+): Rectangle {
+  const w = Math.max(MIN_POPUP_W, Math.min(MAX_POPUP_W, Math.round(popupWidth)));
+  const h = Math.max(MIN_POPUP_H, Math.min(MAX_POPUP_H, Math.round(popupHeight)));
+  const margin = 8;
+
+  // Prefer right-aligned below the extension icon (standard Chrome/Edge toolbar behavior)
+  let x = Math.round(anchorScreen.x + anchorScreen.width - w);
+  let y = Math.round(anchorScreen.y + anchorScreen.height + 6);
+
+  if (x < workArea.x + margin) x = workArea.x + margin;
+  if (x + w > workArea.x + workArea.width - margin) {
+    x = Math.max(workArea.x + margin, workArea.x + workArea.width - w - margin);
+  }
+  if (y + h > workArea.y + workArea.height - margin) {
+    // Flip above anchor if there's not enough room below, else clamp inside workArea
+    const aboveY = Math.round(anchorScreen.y - h - 6);
+    y = aboveY >= workArea.y + margin ? aboveY : Math.max(workArea.y + margin, workArea.y + workArea.height - h - margin);
+  }
+
+  return { x, y, width: w, height: h };
+}
 
 interface RawManifest {
   manifest_version?: number;
@@ -124,6 +171,9 @@ export class ExtensionManager {
   // Maps our record.id -> Map<Session, electronExtensionId>
   private loadedIds = new Map<string, Map<Session, string>>();
   private popupWindow: BrowserWindow | null = null;
+  private activePopupExtId: string | null = null;
+  private lastPopupOpenedAt = 0;
+  private popupParentCleanup: (() => void) | null = null;
   private pendingOps = new Set<string>();
 
   constructor(dataDir: string, db: MinDatabase, onChanged: () => void) {
@@ -376,45 +426,220 @@ export class ExtensionManager {
     return true;
   }
 
-  private openExtensionPage(id: string, partition: string, pageKind: 'popup' | 'options'): boolean {
+  public closePopup(): void {
+    if (this.popupParentCleanup) {
+      this.popupParentCleanup();
+      this.popupParentCleanup = null;
+    }
+    this.activePopupExtId = null;
+    if (this.popupWindow && !this.popupWindow.isDestroyed()) {
+      this.popupWindow.close();
+    }
+    this.popupWindow = null;
+  }
+
+  public openPopup(
+    id: string,
+    partition: string,
+    options?: {
+      parentWindow?: BaseWindow;
+      anchor?: ExtensionPopupAnchor;
+      onOpenUrl?: (url: string) => void;
+    },
+  ): boolean {
+    // Toggle behavior: clicking the currently open extension icon closes the dropdown
+    if (this.activePopupExtId === id && this.popupWindow && !this.popupWindow.isDestroyed()) {
+      this.closePopup();
+      return false;
+    }
+
     const rec = this.records.get(id);
     if (!rec || !rec.enabled) return false;
     const ses = session.fromPartition(partition);
     const electronId = this.loadedIds.get(id)?.get(ses) ?? rec.electronId;
-    const relPage = pageKind === 'options' ? rec.optionsPage : (rec.popupPath ?? rec.optionsPage);
+    const relPage = rec.popupPath ?? rec.optionsPage;
     if (!electronId || !relPage) return false;
 
     const cleanRel = relPage.replace(/^\/+/, '');
     const targetUrl = `chrome-extension://${electronId}/${cleanRel}`;
 
-    if (this.popupWindow && !this.popupWindow.isDestroyed()) {
-      this.popupWindow.close();
+    this.closePopup();
+
+    const parentWin = options?.parentWindow && !options.parentWindow.isDestroyed() ? options.parentWindow : undefined;
+    let anchorScreen: Rectangle;
+    if (parentWin && options?.anchor) {
+      const cb = parentWin.getContentBounds();
+      anchorScreen = {
+        x: Math.round(cb.x + options.anchor.x),
+        y: Math.round(cb.y + options.anchor.y),
+        width: Math.max(1, Math.round(options.anchor.width)),
+        height: Math.max(1, Math.round(options.anchor.height)),
+      };
+    } else if (parentWin) {
+      const cb = parentWin.getContentBounds();
+      anchorScreen = { x: cb.x + cb.width - 140, y: cb.y + 44, width: 28, height: 28 };
+    } else {
+      const cur = screen.getCursorScreenPoint();
+      anchorScreen = { x: cur.x - 14, y: cur.y, width: 28, height: 28 };
     }
 
-    this.popupWindow = new BrowserWindow({
-      width: pageKind === 'options' ? 760 : 400,
-      height: pageKind === 'options' ? 600 : 540,
-      title: pageKind === 'options' ? `${rec.name} — Options` : rec.name,
-      autoHideMenuBar: true,
+    const display = screen.getDisplayNearestPoint({ x: anchorScreen.x, y: anchorScreen.y });
+    const initialBounds = computeAnchoredPopupBounds(
+      anchorScreen,
+      DEFAULT_POPUP_W,
+      DEFAULT_POPUP_H,
+      display.workArea,
+    );
+
+    const popup = new BrowserWindow({
+      ...initialBounds,
+      parent: parentWin,
+      frame: false,
+      resizable: false,
+      movable: false,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      hasShadow: true,
+      roundedCorners: true,
+      show: false,
       backgroundColor: '#182028',
       webPreferences: {
         partition,
         contextIsolation: true,
+        nodeIntegration: false,
         sandbox: true,
       },
     });
-    void this.popupWindow.loadURL(targetUrl);
-    this.popupWindow.on('closed', () => {
-      this.popupWindow = null;
+
+    this.popupWindow = popup;
+    this.activePopupExtId = id;
+    this.lastPopupOpenedAt = Date.now();
+
+    // Open links clicked inside the extension popup as tabs in the parent browser window
+    popup.webContents.setWindowOpenHandler(({ url }) => {
+      if (url && (url.startsWith('http://') || url.startsWith('https://') || url.startsWith('chrome-extension://'))) {
+        options?.onOpenUrl?.(url);
+        this.closePopup();
+      }
+      return { action: 'deny' };
+    });
+
+    // Close smoothly on Escape key inside extension popup
+    popup.webContents.on('before-input-event', (_e, input) => {
+      if (input.type === 'keyDown' && input.key === 'Escape') {
+        this.closePopup();
+      }
+    });
+
+    // Measure true extension DOM size and snap smoothly below icon before revealing
+    const fitToContent = async () => {
+      if (popup.isDestroyed() || popup.webContents.isDestroyed()) return;
+      try {
+        const dims = (await popup.webContents.executeJavaScript(`(() => {
+          const doc = document.documentElement;
+          const body = document.body;
+          const w = Math.max(
+            body ? body.scrollWidth : 0,
+            body ? body.offsetWidth : 0,
+            doc ? doc.scrollWidth : 0,
+          );
+          const h = Math.max(
+            body ? body.scrollHeight : 0,
+            body ? body.offsetHeight : 0,
+            doc ? doc.scrollHeight : 0,
+          );
+          return { w, h };
+        })()`)) as { w: number; h: number };
+
+        if (!popup.isDestroyed() && dims && dims.w > 40 && dims.h > 40) {
+          const nextBounds = computeAnchoredPopupBounds(
+            anchorScreen,
+            Math.max(MIN_POPUP_W, dims.w + 2),
+            Math.max(MIN_POPUP_H, dims.h + 2),
+            display.workArea,
+          );
+          popup.setBounds(nextBounds);
+        }
+      } catch {
+        // Keep initial bounds if page script inspection is blocked
+      }
+    };
+
+    popup.webContents.once('did-finish-load', () => {
+      void (async () => {
+        await fitToContent();
+        if (!popup.isDestroyed()) {
+          this.lastPopupOpenedAt = Date.now();
+          popup.show();
+          popup.focus();
+          // Re-measure briefly after async React/Vue hydration inside extension popups
+          setTimeout(() => void fitToContent(), 180);
+        }
+      })();
+    });
+
+    popup.on('blur', () => {
+      if (Date.now() - this.lastPopupOpenedAt < 180) return;
+      this.closePopup();
+    });
+
+    if (parentWin) {
+      const dismissOnParentChange = () => this.closePopup();
+      parentWin.on('move', dismissOnParentChange);
+      parentWin.on('resize', dismissOnParentChange);
+      parentWin.on('minimize', dismissOnParentChange);
+      this.popupParentCleanup = () => {
+        if (!parentWin.isDestroyed()) {
+          parentWin.removeListener('move', dismissOnParentChange);
+          parentWin.removeListener('resize', dismissOnParentChange);
+          parentWin.removeListener('minimize', dismissOnParentChange);
+        }
+      };
+    }
+
+    popup.on('closed', () => {
+      if (this.popupParentCleanup) {
+        this.popupParentCleanup();
+        this.popupParentCleanup = null;
+      }
+      if (this.popupWindow === popup) {
+        this.popupWindow = null;
+        this.activePopupExtId = null;
+      }
+    });
+
+    void popup.loadURL(targetUrl).catch(() => {
+      this.closePopup();
     });
     return true;
   }
 
-  public openPopup(id: string, partition: string): boolean {
-    return this.openExtensionPage(id, partition, 'popup');
-  }
+  public openOptions(id: string, partition: string, onOpenTab?: (url: string) => void): boolean {
+    const rec = this.records.get(id);
+    if (!rec || !rec.enabled) return false;
+    const ses = session.fromPartition(partition);
+    const electronId = this.loadedIds.get(id)?.get(ses) ?? rec.electronId;
+    if (!electronId || !rec.optionsPage) return false;
 
-  public openOptions(id: string, partition: string): boolean {
-    return this.openExtensionPage(id, partition, 'options');
+    const cleanRel = rec.optionsPage.replace(/^\/+/, '');
+    const targetUrl = `chrome-extension://${electronId}/${cleanRel}`;
+
+    if (onOpenTab) {
+      onOpenTab(targetUrl);
+      return true;
+    }
+
+    const win = new BrowserWindow({
+      width: 800,
+      height: 620,
+      title: `${rec.name} — Options`,
+      autoHideMenuBar: true,
+      backgroundColor: '#182028',
+      webPreferences: { partition, contextIsolation: true, nodeIntegration: false, sandbox: true },
+    });
+    void win.loadURL(targetUrl);
+    return true;
   }
 }

@@ -518,9 +518,16 @@ export interface ImportResult {
   historyImported: number;
 }
 
+export interface ExtensionPopupAnchor {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface OmniboxSuggestion {
   id: string;
-  kind: 'tab' | 'bookmark' | 'history' | 'url' | 'search' | 'bang' | 'calc' | 'unit' | 'color';
+  kind: 'tab' | 'bookmark' | 'history' | 'url' | 'search' | 'suggest' | 'bang' | 'calc' | 'unit' | 'color';
   title: string;
   subtitle: string;
   url: string;
@@ -528,6 +535,7 @@ export interface OmniboxSuggestion {
   badge?: string;
   swatchColor?: string;
   copyValue?: string;
+  searchQuery?: string;
 }
 
 export interface BlockedItemRecord {
@@ -579,6 +587,7 @@ export interface BrowserSettings {
   sidebarAutoHide: boolean;
   locale: Locale;
   searchEngine: SearchEngineId;
+  searchSuggestEnabled: boolean;
   showBookmarksBar: boolean;
   ecoEnabled: boolean;
   ecoTimeoutMinutes: number;
@@ -657,6 +666,7 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
   sidebarAutoHide: false,
   locale: 'vi',
   searchEngine: 'google',
+  searchSuggestEnabled: true,
   showBookmarksBar: false,
   ecoEnabled: true,
   ecoTimeoutMinutes: 12,

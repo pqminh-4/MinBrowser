@@ -7,6 +7,7 @@ import {
   extractHostname,
   IPC,
   resolveOmniboxInput,
+  SEARCH_ENGINES,
   type AiProviderId,
   type BrowserSettings,
   type BrowserSnapshot,
@@ -2316,8 +2317,8 @@ export class TabManager {
                 ? `Tìm nhanh trên ${resolved.bangName}`
                 : `Quick search on ${resolved.bangName}`
               : this.settings.locale === 'vi'
-                ? `Tìm kiếm với ${this.settings.searchEngine}`
-                : `Search with ${this.settings.searchEngine}`,
+                ? `Tìm kiếm trên ${SEARCH_ENGINES[this.settings.searchEngine]?.name ?? 'Google'}`
+                : `Search on ${SEARCH_ENGINES[this.settings.searchEngine]?.name ?? 'Google'}`,
         url: resolved.url,
       });
 

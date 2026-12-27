@@ -21,6 +21,7 @@ import {
   type ChromeContextMenuRequest,
   type ClearBrowsingDataOptions,
   type CollectionItemRecord,
+  type ExtensionPopupAnchor,
   type ProfileRecord,
   type SitePermissionDecision,
   type SpeedDialItem,
@@ -35,6 +36,7 @@ import { detectChromiumProfiles, runChromiumImport } from './features/ChromeImpo
 import { translateTextBatch } from './features/PageTranslator';
 import { runLocalSafetyCheck } from './features/SafetyCheck';
 import { ScreenshotTool } from './features/ScreenshotTool';
+import { fetchRemoteOmniboxSuggestions } from './features/SearchSuggest';
 import {
   buildOmniboxContextMenu,
   buildShortcutContextMenu,
@@ -1129,6 +1131,20 @@ function registerIpcHandlers(): void {
     assertIpcSender(e, 'chrome', IPC.OMNIBOX_SUGGEST);
     return getInstanceForSender(e.sender)?.tabs.getOmniboxSuggestions(query) ?? [];
   });
+  ipcMain.handle(IPC.OMNIBOX_SUGGEST_REMOTE, async (e, query: string) => {
+    assertIpcSender(e, 'chrome', IPC.OMNIBOX_SUGGEST_REMOTE);
+    const inst = getInstanceForSender(e.sender);
+    if (!inst || inst.isIncognito || startupFlags.isGuest) return [];
+    const settings = inst.tabs.getSettings();
+    if (!settings.searchSuggestEnabled) return [];
+    return fetchRemoteOmniboxSuggestions({
+      windowKey: inst.id,
+      query: String(query ?? ''),
+      engine: settings.searchEngine,
+      locale: settings.locale,
+      maxItems: 8,
+    });
+  });
   ipcMain.handle(IPC.OVERLAY_OPEN, (e) => {
     assertIpcSender(e, 'chrome', IPC.OVERLAY_OPEN);
     getInstanceForSender(e.sender)?.windowManager.setOverlayActive(true);
@@ -1442,17 +1458,23 @@ function registerIpcHandlers(): void {
     const inst = getInstanceForSender(e.sender);
     return extensions?.list(Boolean(inst?.isIncognito)) ?? [];
   });
-  ipcMain.handle(IPC.EXTENSION_OPEN_POPUP, (e, id: string) => {
+  ipcMain.handle(IPC.EXTENSION_OPEN_POPUP, (e, id: string, anchor?: ExtensionPopupAnchor) => {
     assertIpcSender(e, 'privileged', IPC.EXTENSION_OPEN_POPUP);
     const inst = getInstanceForSender(e.sender);
     if (!inst || !extensions) return false;
-    return extensions.openPopup(id, inst.tabs.getActiveWorkspacePartition());
+    return extensions.openPopup(id, inst.tabs.getActiveWorkspacePartition(), {
+      parentWindow: inst.windowManager.window,
+      anchor,
+      onOpenUrl: (url) => inst.tabs.createTab(url, { activate: true }),
+    });
   });
   ipcMain.handle(IPC.EXTENSION_OPEN_OPTIONS, (e, id: string) => {
     assertIpcSender(e, 'privileged', IPC.EXTENSION_OPEN_OPTIONS);
     const inst = getInstanceForSender(e.sender);
     if (!inst || !extensions) return false;
-    return extensions.openOptions(id, inst.tabs.getActiveWorkspacePartition());
+    return extensions.openOptions(id, inst.tabs.getActiveWorkspacePartition(), (url) => {
+      inst.tabs.createTab(url, { activate: true });
+    });
   });
   ipcMain.handle(IPC.EXTENSION_OPEN_FOLDER, (e, id: string) => {
     assertIpcSender(e, 'internal', IPC.EXTENSION_OPEN_FOLDER);
@@ -2133,6 +2155,7 @@ if (gotSingleInstanceLock) {
   });
 
   app.on('before-quit', () => {
+    extensions?.closePopup();
     syncEngine?.dispose();
     contextMenu?.dispose();
     for (const inst of instances.values()) {

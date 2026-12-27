@@ -87,6 +87,7 @@ interface OverlaysProps {
   kind: OverlayKind;
   snapshot: BrowserSnapshot;
   initialQuery?: string;
+  omniboxAnchor?: { left: number; top: number; width: number } | null;
   onClose: () => void;
   onSwitchOverlay?: (next: OverlayKind) => void;
 }
@@ -233,24 +234,122 @@ export const Overlays: Component<OverlaysProps> = (props) => {
     }
   });
 
-  // Debounced Omnibox suggestions with stale-response cancellation
+  // 2-Phase Real-Time Omnibox Suggestions:
+  // Phase 1: Instant local results (calc, primary search/url, open tabs, bookmarks, history)
+  // Phase 2: Live remote search autocomplete merged seamlessly below primary action
+  const [localSuggestions, setLocalSuggestions] = createSignal<OmniboxSuggestion[]>([]);
+  const [remoteSuggestions, setRemoteSuggestions] = createSignal<OmniboxSuggestion[]>([]);
+
+  const mergedOmniboxSuggestions = createMemo<OmniboxSuggestion[]>(() => {
+    const local = localSuggestions();
+    const remote = remoteSuggestions();
+    if (remote.length === 0) return local;
+
+    // Place live search suggestions directly below smart-eval + primary-action (Chrome/Edge order)
+    const head: OmniboxSuggestion[] = [];
+    const tail: OmniboxSuggestion[] = [];
+    const seenTitles = new Set<string>();
+
+    for (const item of local) {
+      if (item.id === 'smart-eval' || item.id === 'primary-action') {
+        head.push(item);
+        seenTitles.add(item.title.trim().toLowerCase());
+      } else {
+        tail.push(item);
+      }
+    }
+
+    const dedupedRemote: OmniboxSuggestion[] = [];
+    for (const r of remote) {
+      const key = r.title.trim().toLowerCase();
+      if (seenTitles.has(key)) continue;
+      seenTitles.add(key);
+      dedupedRemote.push(r);
+    }
+
+    return [...head, ...dedupedRemote, ...tail].slice(0, 12);
+  });
+
   createEffect(() => {
-    if (props.kind !== 'omnibox') return;
+    setSuggestions(mergedOmniboxSuggestions());
+  });
+
+  createEffect(() => {
+    if (props.kind !== 'omnibox') {
+      setRemoteSuggestions([]);
+      return;
+    }
     const q = query();
     let cancelled = false;
-    const timer = setTimeout(() => {
+
+    const localTimer = setTimeout(() => {
       void api.getOmniboxSuggestions(q).then((res) => {
         if (cancelled) return;
-        setSuggestions(res);
+        setLocalSuggestions(res);
         setSelectedIndex(0);
       });
-    }, q ? 45 : 0);
+    }, q ? 25 : 0);
+
+    const trimmed = q.trim();
+    let remoteTimer: ReturnType<typeof setTimeout> | null = null;
+    if (trimmed.length >= 2) {
+      remoteTimer = setTimeout(() => {
+        void api.getRemoteOmniboxSuggestions(trimmed).then((remote) => {
+          if (cancelled) return;
+          setRemoteSuggestions(remote);
+        });
+      }, 115);
+    } else {
+      setRemoteSuggestions([]);
+    }
 
     onCleanup(() => {
       cancelled = true;
-      clearTimeout(timer);
+      clearTimeout(localTimer);
+      if (remoteTimer) clearTimeout(remoteTimer);
     });
   });
+
+  const searchEngineBadge = createMemo(() => {
+    switch (props.snapshot.settings.searchEngine) {
+      case 'bing': return 'B';
+      case 'duckduckgo': return 'D';
+      case 'brave': return 'Br';
+      case 'google':
+      default: return 'G';
+    }
+  });
+
+  const omniboxAnchoredStyle = createMemo(() => {
+    if (props.kind !== 'omnibox' || !props.omniboxAnchor) return undefined;
+    const anchor = props.omniboxAnchor;
+    const desiredW = Math.min(window.innerWidth - 24, Math.max(560, anchor.width + 64));
+    const left = Math.max(12, Math.min(anchor.left - 16, window.innerWidth - desiredW - 12));
+    const top = Math.max(6, anchor.top - 4);
+    return {
+      position: 'fixed' as const,
+      left: `${left}px`,
+      top: `${top}px`,
+      width: `${desiredW}px`,
+      margin: '0',
+    };
+  });
+
+  const renderSuggestText = (fullText: string, typed: string) => {
+    const cleanTyped = typed.trim();
+    if (!cleanTyped) return <span>{fullText}</span>;
+    if (fullText.toLowerCase().startsWith(cleanTyped.toLowerCase())) {
+      const prefix = fullText.slice(0, cleanTyped.length);
+      const suffix = fullText.slice(cleanTyped.length);
+      return (
+        <span>
+          <span>{prefix}</span>
+          <strong class="suggest-bold">{suffix}</strong>
+        </span>
+      );
+    }
+    return <span>{fullText}</span>;
+  };
 
   const commandActions = createMemo<ActionItem[]>(() => {
     const d = dict().commandPalette;
@@ -786,11 +885,20 @@ export const Overlays: Component<OverlaysProps> = (props) => {
           if (e.target === e.currentTarget) props.onClose();
         }}
       >
-        {/* 1. Command Palette & Smart Omnibox */}
+        {/* 1. Command Palette & Real-Time Anchored Omnibox */}
         <Show when={props.kind === 'command' || props.kind === 'omnibox'}>
-          <div class="command-modal">
+          <div
+            class="command-modal"
+            classList={{ 'omnibox-anchored-modal': props.kind === 'omnibox' && Boolean(props.omniboxAnchor) }}
+            style={omniboxAnchoredStyle()}
+          >
             <div class="command-input-wrap">
-              <Search size={17} color="var(--accent)" />
+              <Show
+                when={props.kind === 'omnibox'}
+                fallback={<Search size={17} color="var(--accent)" />}
+              >
+                <span class="omnibox-engine-badge">{searchEngineBadge()}</span>
+              </Show>
               <input
                 ref={inputRef}
                 class="command-input"
@@ -815,7 +923,7 @@ export const Overlays: Component<OverlaysProps> = (props) => {
               <div class="overlay-toast-inline">{toastMsg()}</div>
             </Show>
 
-            <div class="command-list">
+            <div class="command-list" classList={{ 'omnibox-list': props.kind === 'omnibox' }}>
               <Show
                 when={props.kind === 'omnibox'}
                 fallback={
@@ -872,7 +980,7 @@ export const Overlays: Component<OverlaysProps> = (props) => {
                 <For each={suggestions()}>
                   {(item, idx) => (
                     <div
-                      class="command-row"
+                      class="command-row omnibox-row"
                       classList={{
                         selected: selectedIndex() === idx(),
                         'smart-row': item.kind === 'calc' || item.kind === 'unit' || item.kind === 'color',
@@ -881,8 +989,27 @@ export const Overlays: Component<OverlaysProps> = (props) => {
                       onClick={() => executeOmniboxChoice(item)}
                     >
                       {renderSuggestionIcon(item)}
-                      <span class="command-row-title">{item.title}</span>
-                      <span class="command-row-sub">{item.badge ?? item.subtitle}</span>
+                      <Show
+                        when={item.kind === 'suggest'}
+                        fallback={
+                          <Show
+                            when={item.id === 'primary-action' && item.kind === 'search'}
+                            fallback={
+                              <>
+                                <span class="command-row-title">{item.title}</span>
+                                <span class="command-row-sub">{item.badge ?? item.subtitle}</span>
+                              </>
+                            }
+                          >
+                            <span class="command-row-title">
+                              {item.title}
+                              <span class="omnibox-inline-sep"> - {item.subtitle}</span>
+                            </span>
+                          </Show>
+                        }
+                      >
+                        <span class="command-row-title">{renderSuggestText(item.title, query())}</span>
+                      </Show>
                     </div>
                   )}
                 </For>

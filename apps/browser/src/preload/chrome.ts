@@ -8,6 +8,7 @@ import {
   type CollectionItemRecord,
   type CollectionRecord,
   type DownloadActionResult,
+  type ExtensionPopupAnchor,
   type InstalledPwaApp,
   type OmniboxSuggestion,
   type ProfileRecord,
@@ -137,6 +138,8 @@ const chromeApi = {
 
   getOmniboxSuggestions: (query: string): Promise<OmniboxSuggestion[]> =>
     ipcRenderer.invoke(IPC.OMNIBOX_SUGGEST, query),
+  getRemoteOmniboxSuggestions: (query: string): Promise<OmniboxSuggestion[]> =>
+    ipcRenderer.invoke(IPC.OMNIBOX_SUGGEST_REMOTE, query),
   openOverlay: () => ipcRenderer.invoke(IPC.OVERLAY_OPEN),
   closeOverlay: () => ipcRenderer.invoke(IPC.OVERLAY_CLOSE),
 
@@ -145,7 +148,8 @@ const chromeApi = {
   updateShieldFilters: (): Promise<{ updated: boolean; ruleCount: number }> =>
     ipcRenderer.invoke(IPC.SHIELD_UPDATE_FILTERS),
 
-  openExtensionPopup: (id: string): Promise<boolean> => ipcRenderer.invoke(IPC.EXTENSION_OPEN_POPUP, id),
+  openExtensionPopup: (id: string, anchor?: ExtensionPopupAnchor): Promise<boolean> =>
+    ipcRenderer.invoke(IPC.EXTENSION_OPEN_POPUP, id, anchor),
   respondPermission: (id: string, decision: SitePermissionDecision, remember: boolean) =>
     ipcRenderer.invoke(IPC.PERMISSION_RESPOND, id, decision, remember),
   respondSaveCredential: (id: string, shouldSave: boolean) =>

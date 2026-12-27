@@ -499,6 +499,7 @@ export const vi = {
     newTabShowTelemetry: 'Hiển thị thống kê Shield & Eco RAM trên Tab Mới',
     language: 'Ngôn ngữ hiển thị',
     searchEngine: 'Công cụ tìm kiếm mặc định',
+    searchSuggestEnabled: 'Gợi ý tìm kiếm thời gian thực khi gõ trên thanh địa chỉ',
     ecoEnable: 'Tự động ngủ đông tab nền (Adaptive Eco)',
     ecoTimeout: 'Thời gian chờ trước khi ngủ đông (phút)',
     ecoProtectAudio: 'Không ngủ đông tab đang phát nhạc / video',

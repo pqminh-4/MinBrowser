@@ -12,6 +12,7 @@ vi.mock('electron', () => ({
 }));
 
 import {
+  computeAnchoredPopupBounds,
   ExtensionManager,
   resolveExtensionAssetPath,
   resolveManifestI18nString,
@@ -137,5 +138,47 @@ describe('ExtensionManager security & lifecycle', () => {
     expect(readdirSync(extStorage)).toEqual([]);
 
     db.close();
+  });
+
+  it('positions anchored extension dropdown directly below toolbar icon and clamps inside display workArea', () => {
+    const workArea = { x: 0, y: 0, width: 1920, height: 1040 };
+
+    // Normal toolbar icon on upper-right: right-aligned directly below icon
+    const normal = computeAnchoredPopupBounds(
+      { x: 1500, y: 10, width: 26, height: 26 },
+      380,
+      480,
+      workArea,
+    );
+    expect(normal).toEqual({ x: 1146, y: 42, width: 380, height: 480 });
+
+    // Icon near left edge: clamped to workArea.x + 8
+    const leftEdge = computeAnchoredPopupBounds(
+      { x: 40, y: 10, width: 26, height: 26 },
+      380,
+      480,
+      workArea,
+    );
+    expect(leftEdge.x).toBe(8);
+    expect(leftEdge.y).toBe(42);
+
+    // Clamps popup dimensions within Chrome standard [300..800] x [180..600]
+    const oversized = computeAnchoredPopupBounds(
+      { x: 1600, y: 10, width: 26, height: 26 },
+      1200,
+      900,
+      workArea,
+    );
+    expect(oversized.width).toBe(800);
+    expect(oversized.height).toBe(600);
+
+    const tiny = computeAnchoredPopupBounds(
+      { x: 1600, y: 10, width: 26, height: 26 },
+      120,
+      80,
+      workArea,
+    );
+    expect(tiny.width).toBe(300);
+    expect(tiny.height).toBe(180);
   });
 });
