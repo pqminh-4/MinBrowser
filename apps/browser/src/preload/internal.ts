@@ -25,6 +25,7 @@ import {
   type SyncBackendMode,
   type SyncConfig,
   type SyncRunResult,
+  type UpdateState,
   type VaultEntrySummary,
   type VaultStatus,
 } from '@minbrowser/shared';
@@ -226,6 +227,8 @@ const internalApi = {
   ): Promise<VaultEntrySummary | null> => ipcRenderer.invoke(IPC.VAULT_UPDATE, id, patch),
   revealVaultPassword: (id: string): Promise<string | null> =>
     ipcRenderer.invoke(IPC.VAULT_REVEAL_PASSWORD, id),
+  copyVaultPassword: (id: string): Promise<{ ok: boolean; authCanceled: boolean }> =>
+    ipcRenderer.invoke(IPC.VAULT_COPY_PASSWORD, id),
   deleteVaultEntry: (id: string): Promise<VaultEntrySummary[]> => ipcRenderer.invoke(IPC.VAULT_DELETE, id),
   generateStrongPassword: (
     lengthOrOpts?: number | { length?: number; uppercase?: boolean; digits?: boolean; symbols?: boolean },
@@ -256,6 +259,17 @@ const internalApi = {
   }): Promise<{ ok: boolean; status?: number; error?: string }> =>
     ipcRenderer.invoke(IPC.SYNC_TEST_WEBDAV, override),
   runSyncNow: (): Promise<SyncRunResult | null> => ipcRenderer.invoke(IPC.SYNC_RUN_NOW),
+
+  // OTA Auto-Updater (Ed25519 + SHA-256 verified)
+  getUpdateState: (): Promise<UpdateState | null> => ipcRenderer.invoke(IPC.UPDATE_GET_STATE),
+  checkForUpdates: (): Promise<UpdateState | null> => ipcRenderer.invoke(IPC.UPDATE_CHECK),
+  downloadUpdate: (): Promise<UpdateState | null> => ipcRenderer.invoke(IPC.UPDATE_DOWNLOAD),
+  installDownloadedUpdate: (): Promise<boolean> => ipcRenderer.invoke(IPC.UPDATE_INSTALL_NOW),
+  onUpdateStateChanged: (cb: (state: UpdateState) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, state: UpdateState) => cb(state);
+    ipcRenderer.on(IPC.UPDATE_STATE_CHANGED, listener);
+    return () => ipcRenderer.removeListener(IPC.UPDATE_STATE_CHANGED, listener);
+  },
 };
 
 export type MinInternalApi = typeof internalApi;

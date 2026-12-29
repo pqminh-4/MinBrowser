@@ -13,7 +13,7 @@ const mockElectron = vi.hoisted(() => ({
 
 vi.mock('electron', () => ({
   app: { getPath: vi.fn(() => mockElectron.downloadsDir) },
-  dialog: { showOpenDialog: vi.fn(), showSaveDialogSync: vi.fn() },
+  dialog: { showOpenDialog: vi.fn() },
   shell: { openPath: mockElectron.openPath, showItemInFolder: mockElectron.showItemInFolder },
 }));
 
@@ -29,11 +29,18 @@ describe('DownloadManager', () => {
     vi.clearAllMocks();
   });
 
-  it('sanitizes unsafe filenames and path traversal sequences', () => {
+  it('sanitizes unsafe filenames, reserved Windows names, trailing dots, and preserves extensions', () => {
     expect(sanitizeDownloadFilename('../../evil.exe')).toBe('evil.exe');
     expect(sanitizeDownloadFilename('a<b>c:d|e?f*g.txt')).toBe('a_b_c_d_e_f_g.txt');
     expect(sanitizeDownloadFilename('..')).toBe('download');
     expect(sanitizeDownloadFilename('')).toBe('download');
+    expect(sanitizeDownloadFilename('CON.txt')).toBe('_CON.txt');
+    expect(sanitizeDownloadFilename('nul')).toBe('_nul');
+    expect(sanitizeDownloadFilename('report... ')).toBe('report');
+    const longName = `${'a'.repeat(220)}.tar.gz`;
+    const sanitized = sanitizeDownloadFilename(longName);
+    expect(sanitized.length).toBeLessThanOrEqual(180);
+    expect(sanitized.endsWith('.gz')).toBe(true);
   });
 
   it('marks stale progressing/paused downloads from prior sessions as interrupted on boot', () => {
@@ -86,9 +93,13 @@ describe('DownloadManager', () => {
       getReceivedBytes: () => 512,
       isPaused: () => false,
       canResume: () => false,
+      getSavePath() {
+        return this.savePath;
+      },
       setSavePath(p: string) {
         this.savePath = p;
       },
+      setSaveDialogOptions: vi.fn(),
       cancel() {
         // Electron synchronously or asynchronously emits 'done' with 'cancelled' when cancel() runs
         fakeItemEmitter.emit('done', {}, 'cancelled');
@@ -105,6 +116,11 @@ describe('DownloadManager', () => {
     mgr.remove(dlId);
     expect(mgr.list().length).toBe(0);
     expect(db.getDownloads().length).toBe(0);
+
+    // Disposing DownloadManager removes its session listener (P0-02 leak fix)
+    expect(fakeSession.listenerCount('will-download')).toBe(1);
+    mgr.dispose();
+    expect(fakeSession.listenerCount('will-download')).toBe(0);
 
     db.close();
   });

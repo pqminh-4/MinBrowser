@@ -9,9 +9,9 @@
 
 .shot-toolbar {
   min-height: 52px;
-  padding: 8px 16px;
+  padding: 8px 18px;
   border-bottom: 1px solid var(--border-hairline);
-  background: var(--bg-shell);
+  background: var(--bg-elevated);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -21,7 +21,7 @@
 }
 
 .shot-meta-bar {
-  padding: 6px 16px;
+  padding: 7px 18px;
   border-bottom: 1px solid var(--border-hairline);
   background: var(--bg-surface);
   display: flex;
@@ -37,21 +37,38 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 5px;
+}
+
+.shot-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border-hairline);
+  margin: 0 3px;
+}
+
+.shot-stroke-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-left: 4px;
 }
 
 .shot-tool-btn {
   height: 30px;
   padding: 0 9px;
   border-radius: var(--radius-sm);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-surface);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  transition: all 130ms var(--ease-craft);
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
 }
 
 .shot-tool-btn:hover:not(:disabled) {
@@ -60,27 +77,27 @@
 }
 
 .shot-tool-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.36;
   cursor: not-allowed;
 }
 
 .shot-tool-btn.active {
-  background: var(--bg-surface-active);
+  background: var(--accent-soft);
   border-color: var(--border-accent);
-  color: var(--text-primary);
+  color: var(--accent-text);
 }
 
 .color-dot {
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   border-radius: 99px;
   border: 2px solid transparent;
-  transition: transform 120ms ease, border-color 120ms ease;
+  transition: transform 110ms ease, border-color 110ms ease;
 }
 
 .color-dot.active {
   border-color: var(--text-primary);
-  transform: scale(1.14);
+  transform: scale(1.12);
 }
 
 .shot-stage {
@@ -90,13 +107,9 @@
   display: flex;
   align-items: flex-start;
   justify-content: center;
-  padding: 24px;
-  background-image: radial-gradient(rgba(255, 255, 255, 0.04) 1px, transparent 0);
-  background-size: 20px 20px;
-}
-
-:root[data-mode='light'] .shot-stage {
-  background-image: radial-gradient(rgba(20, 32, 44, 0.08) 1px, transparent 0);
+  padding: 28px;
+  background-image: radial-gradient(var(--border-hairline) 1px, transparent 0);
+  background-size: 22px 22px;
 }
 
 .shot-canvas-wrap {
@@ -106,9 +119,9 @@
 }
 
 .shot-canvas {
-  border-radius: 8px;
+  border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  box-shadow: var(--shadow-lg);
   cursor: crosshair;
   display: block;
 }
@@ -119,7 +132,7 @@
   min-width: 160px;
   height: 32px;
   padding: 0 10px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   border: 1.5px solid var(--accent);
   color: var(--text-primary);

@@ -8,16 +8,13 @@ import {
   type Component,
   type JSX,
 } from 'solid-js';
-import { Download, Eye, Pencil, Plus, Trash2 } from 'lucide-solid';
+import { Download, Eye, FileText, Pencil, Plus, Trash2 } from 'lucide-solid';
 import type { NoteRecord } from '@minbrowser/shared';
-import { ConfirmDialog } from '../shared/InternalComponents';
+import { ConfirmDialog, EmptyState, SearchField, SegmentedControl } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 const LEGACY_STORAGE_KEY = 'minbrowser:scratchpad';
 
-/**
- * Pure JSX inline Markdown formatter (bold, italic, inline code) — zero raw innerHTML / zero XSS risk.
- */
 function renderInlineMarkdown(line: string): JSX.Element[] {
   const tokens: JSX.Element[] = [];
   const re = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g;
@@ -53,24 +50,16 @@ function renderSafeMarkdownBlocks(content: string): JSX.Element[] {
         codeLines.push(lines[i]);
         i++;
       }
-      blocks.push(
-        <pre>
-          <code>{codeLines.join('\n')}</code>
-        </pre>,
-      );
+      blocks.push(<pre><code>{codeLines.join('\n')}</code></pre>);
       i++;
       continue;
     }
 
-    if (/^###\s+/.test(line)) {
-      blocks.push(<h3>{renderInlineMarkdown(line.replace(/^###\s+/, ''))}</h3>);
-    } else if (/^##\s+/.test(line)) {
-      blocks.push(<h2>{renderInlineMarkdown(line.replace(/^##\s+/, ''))}</h2>);
-    } else if (/^#\s+/.test(line)) {
-      blocks.push(<h1>{renderInlineMarkdown(line.replace(/^#\s+/, ''))}</h1>);
-    } else if (/^>\s?/.test(line)) {
-      blocks.push(<blockquote>{renderInlineMarkdown(line.replace(/^>\s?/, ''))}</blockquote>);
-    } else if (/^[-*]\s+/.test(line)) {
+    if (/^###\s+/.test(line)) blocks.push(<h3>{renderInlineMarkdown(line.replace(/^###\s+/, ''))}</h3>);
+    else if (/^##\s+/.test(line)) blocks.push(<h2>{renderInlineMarkdown(line.replace(/^##\s+/, ''))}</h2>);
+    else if (/^#\s+/.test(line)) blocks.push(<h1>{renderInlineMarkdown(line.replace(/^#\s+/, ''))}</h1>);
+    else if (/^>\s?/.test(line)) blocks.push(<blockquote>{renderInlineMarkdown(line.replace(/^>\s?/, ''))}</blockquote>);
+    else if (/^[-*]\s+/.test(line)) {
       const listItems: string[] = [];
       while (i < lines.length && /^[-*]\s+/.test(lines[i])) {
         listItems.push(lines[i].replace(/^[-*]\s+/, ''));
@@ -78,9 +67,7 @@ function renderSafeMarkdownBlocks(content: string): JSX.Element[] {
       }
       blocks.push(
         <ul>
-          {listItems.map((it) => (
-            <li>{renderInlineMarkdown(it)}</li>
-          ))}
+          {listItems.map((it) => <li>{renderInlineMarkdown(it)}</li>)}
         </ul>,
       );
       continue;
@@ -104,15 +91,7 @@ export const NotesApp: Component = () => {
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let dirtyLocal = false;
 
-  const { api, dict, numLocale, isIncognito } = useInternalPage(
-    (d) => d.notes.title,
-    () => {
-      // Live sync between Notes Web Panel and full min://notes tab when idle
-      if (!dirtyLocal && !isIncognito()) {
-        void loadNotes(false);
-      }
-    },
-  );
+  const { api, dict, numLocale, isIncognito } = useInternalPage((d) => d.notes.title);
 
   const selectNote = (note: NoteRecord | null) => {
     setActiveId(note?.id ?? null);
@@ -147,28 +126,43 @@ export const NotesApp: Component = () => {
             localStorage.removeItem(LEGACY_STORAGE_KEY);
           }
         } catch {
-          // Ignore storage access error
+          // Ignore
         }
       }
       setNotes(list);
       const curId = activeId();
       const matched = list.find((n) => n.id === curId) ?? list[0] ?? null;
       if (matched) {
-        if (matched.id !== curId || !dirtyLocal) {
-          selectNote(matched);
-        }
+        if (matched.id !== curId || !dirtyLocal) selectNote(matched);
       } else {
         selectNote(null);
       }
     } catch {
-      // Ignore transient IPC error
+      // Ignore
     }
+  };
+
+  const flushPendingSave = () => {
+    if (!saveTimer) return;
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const id = activeId();
+    if (!id || isIncognito() || !dirtyLocal) return;
+    dirtyLocal = false;
+    void api.updateNote(id, { title: draftTitle(), content: draftContent() }).catch(() => {});
   };
 
   onMount(() => {
     void loadNotes(true);
+    const onFocus = () => {
+      if (!dirtyLocal && !isIncognito()) void loadNotes(false);
+    };
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('beforeunload', flushPendingSave);
     onCleanup(() => {
-      if (saveTimer) clearTimeout(saveTimer);
+      window.removeEventListener('focus', onFocus);
+      window.removeEventListener('beforeunload', flushPendingSave);
+      flushPendingSave();
     });
   });
 
@@ -226,9 +220,7 @@ export const NotesApp: Component = () => {
       saveTimer = null;
       void api.updateNote(id, { title, content }).then((updated) => {
         dirtyLocal = false;
-        if (updated) {
-          setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
-        }
+        if (updated) setNotes((prev) => prev.map((n) => (n.id === id ? updated : n)));
       });
     }, 280);
   };
@@ -256,20 +248,18 @@ export const NotesApp: Component = () => {
     <div class="notes-shell">
       <aside class="notes-sidebar">
         <div style={{ display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '8px' }}>
-          <strong style={{ 'font-size': '13.5px' }}>{dict().notes.title}</strong>
-          <button class="action-btn" style={{ height: '28px', padding: '0 9px' }} onClick={() => void handleCreate()}>
+          <strong style={{ 'font-size': '13.5px', 'letter-spacing': '-0.01em' }}>{dict().notes.title}</strong>
+          <button class="action-btn" style={{ height: '28px', padding: '0 10px' }} onClick={() => void handleCreate()}>
             <Plus size={13} />
             <span>{dict().notes.newNote}</span>
           </button>
         </div>
 
-        <input
-          class="history-search"
-          style={{ height: '30px', 'font-size': '12px', padding: '0 10px' }}
-          type="text"
+        <SearchField
+          height="30px"
           placeholder={dict().notes.searchPlaceholder}
           value={search()}
-          onInput={(e) => setSearch(e.currentTarget.value)}
+          onInput={setSearch}
         />
 
         <div class="notes-list">
@@ -307,26 +297,29 @@ export const NotesApp: Component = () => {
         <Show
           when={activeId()}
           fallback={
-            <div style={{ flex: 1, display: 'flex', 'flex-direction': 'column', 'align-items': 'center', 'justify-content': 'center', gap: '12px', color: 'var(--text-muted)', 'text-align': 'center' }}>
-              <span>{dict().notes.empty}</span>
-              <button class="action-btn" onClick={() => void handleCreate()}>
-                <Plus size={14} />
-                <span>{dict().notes.newNote}</span>
-              </button>
+            <div style={{ flex: 1, display: 'flex', 'align-items': 'center', 'justify-content': 'center' }}>
+              <EmptyState
+                icon={<FileText size={18} />}
+                message={dict().notes.empty}
+                action={
+                  <button class="action-btn" onClick={() => void handleCreate()}>
+                    <Plus size={14} />
+                    <span>{dict().notes.newNote}</span>
+                  </button>
+                }
+              />
             </div>
           }
         >
           <div style={{ display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '8px', 'flex-wrap': 'wrap' }}>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button class="chip-btn" classList={{ active: mode() === 'edit' }} onClick={() => setMode('edit')}>
-                <Pencil size={12} />
-                <span>{dict().notes.editMode}</span>
-              </button>
-              <button class="chip-btn" classList={{ active: mode() === 'preview' }} onClick={() => setMode('preview')}>
-                <Eye size={12} />
-                <span>{dict().notes.previewMode}</span>
-              </button>
-            </div>
+            <SegmentedControl<'edit' | 'preview'>
+              value={mode()}
+              options={[
+                { value: 'edit', label: dict().notes.editMode, icon: <Pencil size={12} /> },
+                { value: 'preview', label: dict().notes.previewMode, icon: <Eye size={12} /> },
+              ]}
+              onChange={setMode}
+            />
 
             <div style={{ display: 'flex', 'align-items': 'center', gap: '6px' }}>
               <span class="tabular" style={{ 'font-size': '11px', color: 'var(--text-muted)' }}>
@@ -335,11 +328,7 @@ export const NotesApp: Component = () => {
               <button class="ghost-icon-btn" onClick={handleExport} title={dict().notes.exportNote}>
                 <Download size={13} />
               </button>
-              <button
-                class="ghost-icon-btn"
-                onClick={() => setPendingDeleteId(activeId())}
-                title={dict().common.delete}
-              >
+              <button class="ghost-icon-btn" onClick={() => setPendingDeleteId(activeId())} title={dict().common.delete}>
                 <Trash2 size={13} />
               </button>
             </div>

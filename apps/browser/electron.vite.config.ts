@@ -37,6 +37,7 @@ export default defineConfig({
       rollupOptions: {
         input: {
           chrome: resolve(__dirname, 'src/renderer/chrome.html'),
+          overlay: resolve(__dirname, 'src/renderer/overlay.html'),
           newtab: resolve(__dirname, 'src/renderer/newtab.html'),
           settings: resolve(__dirname, 'src/renderer/settings.html'),
           history: resolve(__dirname, 'src/renderer/history.html'),

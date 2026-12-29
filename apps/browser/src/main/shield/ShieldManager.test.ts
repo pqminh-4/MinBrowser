@@ -85,6 +85,14 @@ describe('ShieldManager helpers & HTTPS-Only fallback', () => {
     expect(stripped).toBe('https://example.com/article?id=42');
     expect(shield.stripUrl('https://example.com/article?id=42')).toBeNull();
 
+    // P1-02 & P1-15 Per-site Shield & Script blocking RAM cache stays synced with DB
+    expect(shield.isEnabledForDomain('trusted.example')).toBe(true);
+    shield.toggleSiteShield('trusted.example');
+    expect(shield.isEnabledForDomain('trusted.example')).toBe(false);
+    expect(shield.isScriptsBlockedForDomain('untrusted.example')).toBe(false);
+    shield.setSiteBlockScripts('untrusted.example', true);
+    expect(shield.isScriptsBlockedForDomain('untrusted.example')).toBe(true);
+
     shield.dispose();
     db.close();
   });

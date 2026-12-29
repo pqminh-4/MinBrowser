@@ -11,23 +11,44 @@ interface LiveDownloadEntry {
   lastSampleAt: number;
 }
 
+const WINDOWS_RESERVED_BASENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 export function sanitizeDownloadFilename(rawName: string): string {
-  const base = basename(rawName || 'download')
+  const cleaned = basename(rawName || 'download')
     .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, '_')
+    .replace(/[. ]+$/g, '')
     .trim();
-  if (!base || base === '.' || base === '..') return 'download';
-  return base.slice(0, 180);
+
+  if (!cleaned || cleaned === '.' || cleaned === '..') return 'download';
+
+  const lastDot = cleaned.lastIndexOf('.');
+  const hasExt = lastDot > 0 && cleaned.length - lastDot <= 24;
+  let stem = hasExt ? cleaned.slice(0, lastDot).replace(/[. ]+$/g, '') : cleaned;
+  const ext = hasExt ? cleaned.slice(lastDot) : '';
+
+  if (!stem || stem === '.' || stem === '..') stem = 'download';
+  if (WINDOWS_RESERVED_BASENAME_RE.test(stem)) {
+    stem = `_${stem}`;
+  }
+
+  const maxStemLen = Math.max(16, 180 - ext.length);
+  if (stem.length > maxStemLen) {
+    stem = stem.slice(0, maxStemLen).replace(/[. ]+$/g, '') || 'download';
+  }
+
+  return `${stem}${ext}`;
 }
 
 export class DownloadManager {
   private readonly db: MinDatabase;
   private readonly onChanged: () => void;
   private readonly getSettings: () => BrowserSettings;
-  private attachedSessions = new WeakSet<Session>();
+  private sessionHandlers = new Map<Session, (event: Electron.Event, item: DownloadItem, wc: WebContents) => void>();
   private liveDownloads = new Map<string, LiveDownloadEntry>();
   private removedIds = new Set<string>();
   private records: DownloadItemRecord[] = [];
   private isIncognito: boolean;
+  private disposed = false;
 
   constructor(
     db: MinDatabase,
@@ -82,8 +103,18 @@ export class DownloadManager {
   }
 
   private resolveUniqueSavePath(downloadsDir: string, filename: string): string {
-    mkdirSync(downloadsDir, { recursive: true });
-    let uniquePath = join(downloadsDir, filename);
+    let targetDir = downloadsDir;
+    try {
+      mkdirSync(targetDir, { recursive: true });
+    } catch {
+      targetDir = app.getPath('downloads');
+      try {
+        mkdirSync(targetDir, { recursive: true });
+      } catch {
+        // Ignore if directory cannot be created
+      }
+    }
+    let uniquePath = join(targetDir, filename);
     if (!existsSync(uniquePath)) return uniquePath;
 
     const dotIdx = filename.lastIndexOf('.');
@@ -91,41 +122,39 @@ export class DownloadManager {
     const ext = dotIdx > 0 ? filename.slice(dotIdx) : '';
 
     for (let suffix = 1; suffix <= 999; suffix++) {
-      uniquePath = join(downloadsDir, `${base} (${suffix})${ext}`);
+      uniquePath = join(targetDir, `${base} (${suffix})${ext}`);
       if (!existsSync(uniquePath)) return uniquePath;
     }
-    return join(downloadsDir, `${base}-${Date.now()}${ext}`);
+    return join(targetDir, `${base}-${Date.now()}${ext}`);
   }
 
   public attachToSession(ses: Session): void {
-    if (this.attachedSessions.has(ses)) return;
-    this.attachedSessions.add(ses);
+    if (this.disposed || this.sessionHandlers.has(ses)) return;
 
-    ses.on('will-download', (_event, item) => {
+    const handler = (_event: Electron.Event, item: DownloadItem) => {
+      if (this.disposed) return;
       const id = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       const filename = sanitizeDownloadFilename(item.getFilename());
       const settings = this.getSettings();
       const downloadsDir = this.getDownloadDir();
 
-      let uniquePath = this.resolveUniqueSavePath(downloadsDir, filename);
+      const uniquePath = this.resolveUniqueSavePath(downloadsDir, filename);
       if (settings.downloadAskWhereToSave) {
-        const chosen = dialog.showSaveDialogSync({
+        // Non-blocking native Save As dialog so Main Process & all windows stay responsive
+        item.setSaveDialogOptions({
           defaultPath: uniquePath,
         });
-        if (!chosen) {
-          item.cancel();
-          return;
-        }
-        uniquePath = chosen;
+      } else {
+        item.setSavePath(uniquePath);
       }
-      item.setSavePath(uniquePath);
 
       const now = Date.now();
+      const initialPath = item.getSavePath() || uniquePath;
       const record: DownloadItemRecord = {
         id,
         url: item.getURL(),
-        filename: basename(uniquePath) || filename,
-        savePath: uniquePath,
+        filename: basename(initialPath) || filename,
+        savePath: initialPath,
         mimeType: item.getMimeType() || '',
         receivedBytes: 0,
         totalBytes: item.getTotalBytes(),
@@ -157,6 +186,11 @@ export class DownloadManager {
         entry.lastBytes = received;
         entry.lastSampleAt = t;
 
+        const actualPath = item.getSavePath();
+        if (actualPath) {
+          record.savePath = actualPath;
+          record.filename = basename(actualPath) || record.filename;
+        }
         record.receivedBytes = received;
         record.totalBytes = item.getTotalBytes();
         record.speedBytesPerSec = item.isPaused() ? 0 : speed;
@@ -173,6 +207,11 @@ export class DownloadManager {
           return;
         }
 
+        const actualPath = item.getSavePath();
+        if (actualPath) {
+          record.savePath = actualPath;
+          record.filename = basename(actualPath) || record.filename;
+        }
         record.receivedBytes = item.getReceivedBytes();
         record.totalBytes = item.getTotalBytes();
         record.speedBytesPerSec = 0;
@@ -183,7 +222,10 @@ export class DownloadManager {
         if (!this.isIncognito) this.db.upsertDownload(record);
         this.onChanged();
       });
-    });
+    };
+
+    this.sessionHandlers.set(ses, handler);
+    ses.on('will-download', handler);
   }
 
   public pause(id: string): void {
@@ -252,6 +294,16 @@ export class DownloadManager {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const [ses, handler] of this.sessionHandlers.entries()) {
+      try {
+        ses.off('will-download', handler);
+      } catch {
+        // Ignore already-destroyed sessions
+      }
+    }
+    this.sessionHandlers.clear();
     for (const entry of this.liveDownloads.values()) {
       try {
         entry.item.cancel();

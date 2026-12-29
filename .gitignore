@@ -8,9 +8,12 @@ target/
 !packages/adblock-native/index.js
 !packages/adblock-native/index.d.ts
 
-# Logs & local DB
+# Logs, secrets & local DB
 *.log
 *.tmp
+*.pem
+*.key
+.ota-keys/
 *.db
 *.db-wal
 *.db-shm

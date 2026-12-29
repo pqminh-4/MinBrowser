@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { dialog } from 'electron';
 import {
@@ -164,22 +164,29 @@ export function mergeSyncPayloads(local: SyncPlainPayload, remote: SyncPlainPayl
   const getDeletedAt = (type: SyncTombstoneRecord['entityType'], key: string): number =>
     tombMap.get(`${type}:${key}`)?.deletedAt ?? 0;
 
-  // Bookmarks
+  // Bookmarks (compare by updatedAt ?? createdAt so renames/folder moves sync reliably)
   const bmMap = new Map<string, BookmarkEntry>();
   for (const b of [...remote.bookmarks, ...local.bookmarks]) {
-    if (getDeletedAt('bookmark', b.url) > b.createdAt) continue;
+    const bTs = b.updatedAt ?? b.createdAt;
+    if (getDeletedAt('bookmark', b.url) > bTs) continue;
     const existing = bmMap.get(b.url);
-    if (!existing || b.createdAt >= existing.createdAt) {
+    const existingTs = existing ? (existing.updatedAt ?? existing.createdAt) : -1;
+    if (!existing || bTs >= existingTs) {
       bmMap.set(b.url, b);
     }
   }
 
-  // Speed Dial (keyed strictly by URL)
+  // Speed Dial (keyed by URL; compare updatedAt against tombstone so re-adding works immediately)
   const sdMap = new Map<string, SpeedDialItem>();
   for (const s of [...remote.speedDial, ...local.speedDial]) {
+    const sTs = s.updatedAt ?? 0;
     const delAt = getDeletedAt('speed_dial', s.url);
-    if (delAt > 0) continue;
-    if (!sdMap.has(s.url)) sdMap.set(s.url, s);
+    if (delAt > 0 && delAt >= sTs) continue;
+    const existing = sdMap.get(s.url);
+    const existingTs = existing ? (existing.updatedAt ?? 0) : -1;
+    if (!existing || sTs >= existingTs) {
+      sdMap.set(s.url, s);
+    }
   }
 
   // Custom Cosmetic Rules
@@ -235,7 +242,13 @@ export function mergeSyncPayloads(local: SyncPlainPayload, remote: SyncPlainPayl
 export function isValidWebdavUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl.trim());
-    return u.protocol === 'https:' || u.protocol === 'http:';
+    if (u.protocol === 'https:') return true;
+    // Allow unencrypted HTTP strictly for local loopback testing to prevent plaintext Basic Auth leaks
+    if (u.protocol === 'http:') {
+      const host = u.hostname.toLowerCase();
+      return host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+    }
+    return false;
   } catch {
     return false;
   }
@@ -581,7 +594,14 @@ export class E2EESyncEngine {
       }
     }
     for (const b of merged.bookmarks) {
-      this.db.createBookmark({ title: b.title, url: b.url, folder: b.folder, favicon: b.favicon, createdAt: b.createdAt });
+      this.db.createBookmark({
+        title: b.title,
+        url: b.url,
+        folder: b.folder,
+        favicon: b.favicon,
+        createdAt: b.createdAt,
+        updatedAt: b.updatedAt ?? b.createdAt,
+      });
     }
 
     const activeSdUrls = new Set(merged.speedDial.map((s) => s.url));
@@ -692,7 +712,29 @@ export class E2EESyncEngine {
       const target = join(meta.folderPath, SYNC_FILENAME);
       const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
       writeFileSync(tmp, serialized, 'utf-8');
-      renameSync(tmp, target);
+      try {
+        // Retry briefly if OneDrive / Google Drive momentarily locks the target file on Windows
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          try {
+            renameSync(tmp, target);
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            await new Promise((r) => setTimeout(r, 120 * (attempt + 1)));
+          }
+        }
+        if (lastErr) throw lastErr;
+      } finally {
+        if (existsSync(tmp)) {
+          try {
+            rmSync(tmp, { force: true });
+          } catch {
+            // Ignore cleanup failure
+          }
+        }
+      }
       return;
     }
 

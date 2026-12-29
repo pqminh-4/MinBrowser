@@ -128,4 +128,63 @@ describe('E2EESyncEngine crypto & conflict-free merge', () => {
     ]);
     expect(merged.tombstones?.some((t) => t.entityKey === 'https://very-old.example')).toBe(false);
   });
+
+  it('resolves bookmark rename conflicts using updatedAt rather than createdAt (P1-14)', () => {
+    const local: SyncPlainPayload = {
+      version: 1,
+      updatedAt: 500,
+      bookmarks: [
+        {
+          id: 'b1',
+          title: 'GitHub — Renamed Later',
+          url: 'https://github.com',
+          folder: 'Engineering',
+          favicon: null,
+          createdAt: 100,
+          updatedAt: 450,
+        },
+      ],
+      speedDial: [
+        {
+          id: 's1',
+          title: 'GitHub Updated',
+          url: 'https://github.com',
+          domain: 'github.com',
+          sortOrder: 0,
+          updatedAt: 450,
+        },
+      ],
+      customCosmetics: [],
+    };
+    const remote: SyncPlainPayload = {
+      version: 1,
+      updatedAt: 400,
+      bookmarks: [
+        {
+          id: 'b1',
+          title: 'GitHub Old Title',
+          url: 'https://github.com',
+          folder: 'Bookmarks Bar',
+          favicon: null,
+          createdAt: 200,
+          updatedAt: 250,
+        },
+      ],
+      speedDial: [
+        {
+          id: 's1',
+          title: 'GitHub Old',
+          url: 'https://github.com',
+          domain: 'github.com',
+          sortOrder: 0,
+          updatedAt: 200,
+        },
+      ],
+      customCosmetics: [],
+    };
+    const merged = mergeSyncPayloads(local, remote);
+    expect(merged.bookmarks[0].title).toBe('GitHub — Renamed Later');
+    expect(merged.bookmarks[0].folder).toBe('Engineering');
+    expect(merged.speedDial[0].title).toBe('GitHub Updated');
+  });
 });

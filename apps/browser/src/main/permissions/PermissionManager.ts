@@ -1,4 +1,4 @@
-import type { Session, WebContents } from 'electron';
+import { dialog, type Session, type WebContents } from 'electron';
 import {
   extractHostname,
   getDict,
@@ -67,24 +67,28 @@ export class PermissionManager {
   private readonly db: MinDatabase;
   private readonly isIncognito: boolean;
   private readonly getLocale: () => Locale;
-  private readonly onChanged: () => void;
+  private readonly onChanged: (webContentsId?: number) => void;
   private readonly onMediaCaptureGranted?: (webContentsId: number) => void;
-  private attachedSessions = new WeakSet<Session>();
+  private readonly fallbackDialogMode: boolean;
+  private attachedSessions = new Set<Session>();
   private watchedWebContents = new WeakSet<WebContents>();
   private queue: QueuedPermission[] = [];
+  private disposed = false;
 
   constructor(
     db: MinDatabase,
     isIncognito: boolean,
-    onChanged: () => void,
+    onChanged: (webContentsId?: number) => void,
     getLocale: () => Locale = () => 'vi',
     onMediaCaptureGranted?: (webContentsId: number) => void,
+    options?: { fallbackDialogMode?: boolean },
   ) {
     this.db = db;
     this.isIncognito = isIncognito;
     this.getLocale = getLocale;
     this.onChanged = onChanged;
     this.onMediaCaptureGranted = onMediaCaptureGranted;
+    this.fallbackDialogMode = Boolean(options?.fallbackDialogMode);
   }
 
   private settleEntry(entry: QueuedPermission, granted: boolean): void {
@@ -142,7 +146,7 @@ export class PermissionManager {
     }
     if (changed) {
       this.queue = remaining;
-      this.onChanged();
+      this.onChanged(webContentsId);
     }
     return changed;
   }
@@ -169,7 +173,7 @@ export class PermissionManager {
 
     if (changed) {
       this.queue = remaining;
-      this.onChanged();
+      this.onChanged(webContentsId);
     }
     return changed;
   }
@@ -216,7 +220,7 @@ export class PermissionManager {
   }
 
   public attachToSession(ses: Session): void {
-    if (this.attachedSessions.has(ses)) return;
+    if (this.disposed || this.attachedSessions.has(ses)) return;
     this.attachedSessions.add(ses);
 
     ses.setPermissionCheckHandler((_wc, permission, requestingOrigin) => {
@@ -274,6 +278,36 @@ export class PermissionManager {
 
       this.watchWebContentsLifecycle(wc);
 
+      const label = getLocalizedPermissionLabel(permission, this.getLocale());
+
+      // Standalone PWA windows have no Chrome permission bar, so present a native OS prompt
+      if (this.fallbackDialogMode) {
+        const d = getDict(this.getLocale()).permissions;
+        void dialog
+          .showMessageBox({
+            type: 'question',
+            title: 'MinBrowser',
+            message: `${domain} ${d.requestPrompt} ${label}`,
+            buttons: [d.allowOnce, d.allowAlways, d.deny, d.denyAlways],
+            defaultId: 0,
+            cancelId: 2,
+            noLink: true,
+          })
+          .then(({ response }) => {
+            const granted = response === 0 || response === 1;
+            const remember = response === 1 || response === 3;
+            if (remember && !this.isIncognito) {
+              this.db.setSitePermission(domain, permission, granted ? 'allow' : 'deny');
+            }
+            if (granted && MEDIA_CAPTURE_PERMISSIONS.has(permission)) {
+              this.onMediaCaptureGranted?.(wc.id);
+            }
+            callback(granted);
+          })
+          .catch(() => callback(false));
+        return;
+      }
+
       const id = `perm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
       this.queue.push({
         request: {
@@ -281,14 +315,14 @@ export class PermissionManager {
           domain,
           origin,
           permission,
-          label: getLocalizedPermissionLabel(permission, this.getLocale()),
+          label,
         },
         webContentsId: wc.id,
         origin,
         callback,
         settled: false,
       });
-      this.onChanged();
+      this.onChanged(wc.id);
     });
   }
 
@@ -304,10 +338,21 @@ export class PermissionManager {
       this.onMediaCaptureGranted?.(entry.webContentsId);
     }
     this.settleEntry(entry, decision === 'allow');
-    this.onChanged();
+    this.onChanged(entry.webContentsId);
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const ses of this.attachedSessions) {
+      try {
+        ses.setPermissionCheckHandler(null);
+        ses.setPermissionRequestHandler(null);
+      } catch {
+        // Ignore disposed session
+      }
+    }
+    this.attachedSessions.clear();
     for (const q of this.queue.splice(0)) {
       this.settleEntry(q, false);
     }

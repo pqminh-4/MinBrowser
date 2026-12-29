@@ -11,17 +11,19 @@ describe('ProfileManager & parseStartupFlags (Separate OS Process Multi-Profile)
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  it('parses --profile-id, --user-data-dir, --guest, --app, and initial URL flags cleanly', () => {
+  it('parses --profile-id, --user-data-dir, --min-root-data-dir, --guest, --app, --app-b64, and initial URL flags cleanly', () => {
     expect(
       parseStartupFlags([
         'MinBrowser.exe',
         '--profile-id=prof-work',
         '--user-data-dir=C:\\Profiles\\work',
+        '--min-root-data-dir=C:\\RootData',
         'https://github.com',
       ]),
     ).toEqual({
       profileId: 'prof-work',
       userDataDir: 'C:\\Profiles\\work',
+      rootDataDir: 'C:\\RootData',
       isGuest: false,
       appUrl: null,
       initialUrl: 'https://github.com',
@@ -32,6 +34,7 @@ describe('ProfileManager & parseStartupFlags (Separate OS Process Multi-Profile)
     ).toEqual({
       profileId: 'guest',
       userDataDir: 'C:\\Temp\\g1',
+      rootDataDir: null,
       isGuest: true,
       appUrl: null,
       initialUrl: null,
@@ -42,10 +45,20 @@ describe('ProfileManager & parseStartupFlags (Separate OS Process Multi-Profile)
     ).toEqual({
       profileId: 'default',
       userDataDir: null,
+      rootDataDir: null,
       isGuest: false,
-      appUrl: 'https://linear.app',
+      appUrl: 'https://linear.app/',
       initialUrl: null,
     });
+
+    // Safe Base64URL --app-b64 decoding (P1-08)
+    const encoded = Buffer.from('https://app.example.com/?a=1&b=2#sec', 'utf-8').toString('base64url');
+    expect(parseStartupFlags(['MinBrowser.exe', `--app-b64=${encoded}`]).appUrl).toBe(
+      'https://app.example.com/?a=1&b=2#sec',
+    );
+    // Reject non-http(s) --app-b64 payloads
+    const badEncoded = Buffer.from('javascript:alert(1)', 'utf-8').toString('base64url');
+    expect(parseStartupFlags(['MinBrowser.exe', `--app-b64=${badEncoded}`]).appUrl).toBeNull();
   });
 
   it('creates, updates, and deletes isolated profile directories while protecting default and active profiles', () => {

@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type Component } from 'solid-js';
-import { ExternalLink, Globe, Trash2 } from 'lucide-solid';
+import { Clock, ExternalLink, Globe, Trash2 } from 'lucide-solid';
 import { extractHostname, type HistoryEntry } from '@minbrowser/shared';
-import { ConfirmDialog } from '../shared/InternalComponents';
+import { ConfirmDialog, CustomSelect, EmptyState, SearchField } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 const PAGE_SIZE = 100;
@@ -23,22 +23,15 @@ export const HistoryApp: Component = () => {
       const list = await api.queryHistory(q, PAGE_SIZE, offset);
       if (seq !== reqSeq) return;
       setHasMore(list.length === PAGE_SIZE);
-      if (append) {
-        setEntries((prev) => [...prev, ...list]);
-      } else {
-        setEntries(list);
-      }
+      setEntries(append ? (prev) => [...prev, ...list] : list);
     } catch {
-      // Ignore transient query failure
+      // Ignore
     }
   };
 
-  // Debounced search with monotonic request guard
   createEffect(() => {
     const q = query();
-    const timer = setTimeout(() => {
-      void fetchHistory(q, 0, false);
-    }, q ? 140 : 0);
+    const timer = setTimeout(() => void fetchHistory(q, 0, false), q ? 140 : 0);
     onCleanup(() => clearTimeout(timer));
   });
 
@@ -102,7 +95,7 @@ export const HistoryApp: Component = () => {
   return (
     <div class="page-shell">
       <div class="page-container">
-        <div class="page-header" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-end', gap: '12px', 'flex-wrap': 'wrap' }}>
+        <div class="page-header">
           <div>
             <h1>{dict().history.title}</h1>
             <p class="tabular">
@@ -110,121 +103,112 @@ export const HistoryApp: Component = () => {
             </p>
           </div>
 
-          <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
-            <select
-              class="select-input"
+          <div class="page-header-actions">
+            <CustomSelect<'1h' | '24h' | '7d' | 'all'>
               value={clearRange()}
-              onChange={(e) => setClearRange(e.currentTarget.value as '1h' | '24h' | '7d' | 'all')}
-            >
-              <option value="1h">{dict().history.clearRange1h}</option>
-              <option value="24h">{dict().history.clearRange24h}</option>
-              <option value="7d">{dict().history.clearRange7d}</option>
-              <option value="all">{dict().history.clearRangeAll}</option>
-            </select>
+              options={[
+                { value: '1h', label: dict().history.clearRange1h },
+                { value: '24h', label: dict().history.clearRange24h },
+                { value: '7d', label: dict().history.clearRange7d },
+                { value: 'all', label: dict().history.clearRangeAll },
+              ]}
+              onChange={setClearRange}
+              style={{ 'min-width': '146px' }}
+            />
             <button
               class="action-btn danger"
               onClick={() => void executeClearRange()}
               disabled={entries().length === 0}
             >
-              <Trash2 size={14} />
+              <Trash2 size={13} />
               <span>{dict().history.clearRangeAction}</span>
             </button>
           </div>
         </div>
 
-        <input
-          class="history-search"
-          type="text"
+        <SearchField
           placeholder={dict().settings.historySearch}
           value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
+          onInput={setQuery}
         />
 
         <Show
           when={groupedEntries().length > 0}
-          fallback={
-            <div style={{ padding: '44px 0', 'text-align': 'center', color: 'var(--text-muted)' }}>
-              {dict().settings.historyEmpty}
-            </div>
-          }
+          fallback={<EmptyState icon={<Clock size={18} />} message={dict().settings.historyEmpty} />}
         >
           <For each={groupedEntries()}>
             {(group) => (
-              <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
-                <div style={{ 'font-size': '11.5px', 'font-weight': 600, color: 'var(--text-muted)', 'text-transform': 'uppercase', 'letter-spacing': '0.04em', padding: '4px 4px 2px' }}>
-                  {group.label}
-                </div>
-                <For each={group.items}>
-                  {(entry) => (
-                    <div class="history-item">
-                      <button
-                        style={{ flex: 1, 'min-width': 0, 'text-align': 'left', display: 'flex', 'align-items': 'center', gap: '10px' }}
-                        onClick={() => void api.navigate(entry.url)}
-                        onMouseDown={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            void api.createTab(entry.url);
-                          }
-                        }}
-                      >
-                        <Show
-                          when={entry.favicon}
-                          fallback={<Globe size={14} color="var(--text-muted)" style={{ 'flex-shrink': 0 }} />}
+              <div class="section-block">
+                <div class="ui-group-label">{group.label}</div>
+                <div class="hairline-group">
+                  <For each={group.items}>
+                    {(entry) => (
+                      <div class="list-row">
+                        <button
+                          class="list-row-clickable"
+                          onClick={() => void api.navigate(entry.url)}
+                          onMouseDown={(e) => {
+                            if (e.button === 1) {
+                              e.preventDefault();
+                              void api.createTab(entry.url);
+                            }
+                          }}
                         >
-                          <img
-                            src={entry.favicon!}
-                            alt=""
-                            style={{ width: '16px', height: '16px', 'object-fit': 'contain', 'border-radius': '3px', 'flex-shrink': 0 }}
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                            }}
-                          />
-                        </Show>
-                        <div style={{ 'min-width': 0 }}>
-                          <div style={{ 'font-weight': 500, overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                            {entry.title}
+                          <div class="list-icon-box">
+                            <Show when={entry.favicon} fallback={<Globe size={14} />}>
+                              <img
+                                src={entry.favicon!}
+                                alt=""
+                                style={{ width: '16px', height: '16px', 'object-fit': 'contain', 'border-radius': '3px' }}
+                                onError={(e) => {
+                                  e.currentTarget.style.display = 'none';
+                                }}
+                              />
+                            </Show>
                           </div>
-                          <div style={{ 'font-size': '11.5px', color: 'var(--text-muted)', overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                            {extractHostname(entry.url)} · {entry.url}
+                          <div class="list-row-body">
+                            <div class="list-row-title">{entry.title}</div>
+                            <div class="list-row-meta">
+                              <span>{extractHostname(entry.url)}</span>
+                              <span>·</span>
+                              <span>{entry.url}</span>
+                            </div>
                           </div>
-                        </div>
-                      </button>
+                        </button>
 
-                      <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-shrink': 0 }}>
-                        <span class="badge-pill tabular">
-                          {entry.visitCount} {dict().history.visitsUnit}
-                        </span>
-                        <span class="tabular" style={{ 'font-size': '11.5px', color: 'var(--text-muted)' }}>
-                          {formatDateTime(entry.lastVisitedAt)}
-                        </span>
-                        <button
-                          class="ghost-icon-btn"
-                          onClick={() => void api.createTab(entry.url)}
-                          title={dict().history.openInNewTab}
-                        >
-                          <ExternalLink size={13} />
-                        </button>
-                        <button
-                          class="ghost-icon-btn"
-                          onClick={() => void deleteOne(entry.id)}
-                          title={dict().common.delete}
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        <div class="list-row-actions">
+                          <span class="badge-pill tabular">
+                            {entry.visitCount} {dict().history.visitsUnit}
+                          </span>
+                          <span class="tabular" style={{ 'font-size': '11.5px', color: 'var(--text-muted)', 'margin': '0 4px' }}>
+                            {formatDateTime(entry.lastVisitedAt)}
+                          </span>
+                          <button
+                            class="ghost-icon-btn"
+                            onClick={() => void api.createTab(entry.url)}
+                            title={dict().history.openInNewTab}
+                          >
+                            <ExternalLink size={13} />
+                          </button>
+                          <button
+                            class="ghost-icon-btn"
+                            onClick={() => void deleteOne(entry.id)}
+                            title={dict().common.delete}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        </div>
                       </div>
-                    </div>
-                  )}
-                </For>
+                    )}
+                  </For>
+                </div>
               </div>
             )}
           </For>
 
           <Show when={hasMore()}>
-            <div style={{ display: 'flex', 'justify-content': 'center', 'padding-top': '8px' }}>
-              <button
-                class="chip-btn"
-                onClick={() => void fetchHistory(query(), entries().length, true)}
-              >
+            <div style={{ display: 'flex', 'justify-content': 'center' }}>
+              <button class="chip-btn" onClick={() => void fetchHistory(query(), entries().length, true)}>
                 {dict().history.loadMore}
               </button>
             </div>

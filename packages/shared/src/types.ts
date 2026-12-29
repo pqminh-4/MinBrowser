@@ -12,6 +12,69 @@ export type NewTabWallpaper = 'nordic-mist' | 'matte' | 'subtle-grain';
 export type FingerprintProtectionLevel = 'off' | 'standard' | 'strict';
 export type AiProviderId = 'gemini' | 'chatgpt' | 'claude';
 
+export type ToolbarActionId =
+  | 'split-view'
+  | 'translate'
+  | 'reader'
+  | 'smart-dark'
+  | 'screenshot'
+  | 'collections'
+  | 'reading-list'
+  | 'eco'
+  | 'read-aloud'
+  | 'qr'
+  | 'pwa';
+
+export type OverlayKind =
+  | 'command'
+  | 'omnibox'
+  | 'tools'
+  | 'shield'
+  | 'eco'
+  | 'site-info'
+  | 'downloads'
+  | 'tab-search'
+  | 'task-manager'
+  | 'qr'
+  | 'collections'
+  | 'reading-list'
+  | 'profiles'
+  | 'rename-workspace'
+  | 'rename-group'
+  | 'create-workspace'
+  | 'add-web-panel'
+  | 'edit-bookmark'
+  | null;
+
+export interface OverlayAnchorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+export interface OverlayOpenRequest {
+  kind: Exclude<OverlayKind, null>;
+  anchor?: OverlayAnchorRect | null;
+  initialQuery?: string;
+  promptId?: string;
+  promptValue?: string;
+}
+
+export interface TabHoverPreviewPayload {
+  tabId: string;
+  title: string;
+  url: string;
+  thumbnailDataUrl?: string | null;
+  memoryKB: number;
+  isHibernated: boolean;
+  x: number;
+  y: number;
+  placement: 'right' | 'below';
+}
+
 export interface AiSidebarState {
   open: boolean;
   provider: AiProviderId;
@@ -118,6 +181,7 @@ export interface TaskManagerRow {
   tabId: string | null;
   cpuPercent: number;
   memoryMB: number;
+  protected?: boolean;
 }
 
 export interface SafetyCheckReport {
@@ -139,11 +203,11 @@ export interface RecentlyClosedTabItem {
 }
 
 export const GROUP_COLOR_SWATCHES: ReadonlyArray<{ name: string; color: string }> = [
-  { name: 'Glacier Slate', color: '#7DA6B8' },
-  { name: 'Nordic Sage', color: '#8FA896' },
-  { name: 'Satin Champagne', color: '#C8A97E' },
-  { name: 'Muted Rose', color: '#B88894' },
-  { name: 'Signal Amber', color: '#D97B48' },
+  { name: 'Sapphire Blue', color: '#5B9CF6' },
+  { name: 'Botanical Emerald', color: '#34C79A' },
+  { name: 'Warm Terracotta', color: '#E8925A' },
+  { name: 'Berry Rose', color: '#E06D94' },
+  { name: 'Signal Amber', color: '#F0B429' },
 ];
 
 export interface Workspace {
@@ -192,7 +256,44 @@ export interface TabState {
   isTranslated?: boolean;
   isReadAloudActive?: boolean;
   thumbnailDataUrl?: string | null;
+  hasThumbnail?: boolean;
   httpStatusCode?: number | null;
+}
+
+export interface EcoUpdatePayload {
+  eco: EcoStats;
+  tabMemoryKB: Record<string, number>;
+}
+
+export interface OtaPlatformAsset {
+  url: string;
+  sha256: string;
+  signature: string;
+  sizeBytes?: number;
+}
+
+export interface OtaReleaseManifest {
+  version: string;
+  pubDate: string;
+  notes: string;
+  platforms: {
+    'windows-x86_64'?: OtaPlatformAsset;
+    'windows-x86_64-portable'?: OtaPlatformAsset;
+  };
+}
+
+export interface UpdateState {
+  status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'up-to-date' | 'error';
+  currentVersion: string;
+  latestVersion: string | null;
+  releaseNotes: string;
+  pubDate: string | null;
+  progressPercent: number;
+  downloadPath: string | null;
+  verifiedEd25519: boolean;
+  isPortable: boolean;
+  error: string | null;
+  checkedAt: number | null;
 }
 
 export interface CustomCosmeticRule {
@@ -386,6 +487,8 @@ export interface SpeedDialItem {
   url: string;
   domain: string;
   sortOrder: number;
+  updatedAt?: number;
+  faviconDataUrl?: string | null;
 }
 
 export interface HistoryEntry {
@@ -404,6 +507,7 @@ export interface BookmarkEntry {
   folder: string;
   favicon: string | null;
   createdAt: number;
+  updatedAt?: number;
 }
 
 export type DownloadState =
@@ -585,6 +689,8 @@ export interface BrowserSettings {
   sidebarCollapsed: boolean;
   sidebarWidth: number;
   sidebarAutoHide: boolean;
+  pinnedToolbarActions: ToolbarActionId[];
+  showWebPanelRail: boolean;
   locale: Locale;
   searchEngine: SearchEngineId;
   searchSuggestEnabled: boolean;
@@ -610,6 +716,8 @@ export interface BrowserSettings {
   newTabShowTelemetry: boolean;
   downloadPath: string;
   downloadAskWhereToSave: boolean;
+  vaultRequireOsAuth: boolean;
+  spellcheckLanguages: string[];
 }
 
 export interface WebPanelItem {
@@ -659,11 +767,13 @@ export interface BrowserSnapshot {
 
 export const DEFAULT_SETTINGS: BrowserSettings = {
   themePreset: 'adaptive-mica',
-  colorMode: 'dark',
+  colorMode: 'system',
   layoutMode: 'vertical',
   sidebarCollapsed: false,
-  sidebarWidth: 236,
+  sidebarWidth: 244,
   sidebarAutoHide: false,
+  pinnedToolbarActions: ['split-view'],
+  showWebPanelRail: false,
   locale: 'vi',
   searchEngine: 'google',
   searchSuggestEnabled: true,
@@ -689,6 +799,8 @@ export const DEFAULT_SETTINGS: BrowserSettings = {
   newTabShowTelemetry: true,
   downloadPath: '',
   downloadAskWhereToSave: false,
+  vaultRequireOsAuth: true,
+  spellcheckLanguages: ['vi', 'en-US'],
 };
 
 export const DEFAULT_WEB_PANELS: WebPanelItem[] = [

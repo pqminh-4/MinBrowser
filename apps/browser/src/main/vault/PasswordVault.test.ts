@@ -15,8 +15,20 @@ const mockSafeStorage = vi.hoisted(() => ({
   }),
 }));
 
+const mockClipboard = vi.hoisted(() => ({
+  text: '',
+  writeText: vi.fn(async (t: string) => {
+    mockClipboard.text = t;
+  }),
+  readText: vi.fn(async () => mockClipboard.text),
+  clear: vi.fn(() => {
+    mockClipboard.text = '';
+  }),
+}));
+
 vi.mock('electron', () => ({
   app: { getPath: vi.fn(() => tmpdir()) },
+  clipboard: mockClipboard,
   dialog: { showOpenDialog: vi.fn(), showSaveDialog: vi.fn() },
   safeStorage: mockSafeStorage,
 }));
@@ -149,6 +161,50 @@ describe('PasswordVault (DPAPI fail-safe, AAD origin binding & CRUD)', () => {
     expect(vault.getPendingSavePrompt('win-2', 'tab-A')).toBeNull();
     vault.clearPendingSaveForTab('win-1', 'tab-A');
     expect(vault.getPendingSavePrompt('win-1', 'tab-A')).toBeNull();
+
+    db.close();
+  });
+
+  it('refuses plaintext raw master key fallback, auto-migrates legacy raw key to DPAPI, and auto-clears copied passwords (P1-09)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'min-vault-hardened-'));
+    dirs.push(dir);
+    const db = new MinDatabase(dir);
+
+    // 1. Fresh DB with DPAPI unavailable must refuse creating plaintext raw key
+    mockSafeStorage.available = false;
+    const lockedVault = new PasswordVault(db, () => {});
+    expect(() =>
+      lockedVault.saveCredential({
+        urlOrOrigin: 'https://bank.example',
+        username: 'user',
+        password: 'Secret!Password1',
+      }),
+    ).toThrow(VaultLockedError);
+    expect(db.getMeta('vault_master_key_v1')).toBeNull();
+
+    // 2. Legacy raw key auto-migrates to DPAPI when DPAPI is available
+    const legacyRawKeyHex = Buffer.alloc(32, 7).toString('hex');
+    db.setMeta('vault_master_key_v1', JSON.stringify({ mode: 'raw', payload: legacyRawKeyHex }));
+    mockSafeStorage.available = true;
+    const vault = new PasswordVault(db, () => {});
+    const saved = vault.saveCredential({
+      urlOrOrigin: 'https://secure.example',
+      username: 'alice',
+      password: 'TopSecret!2026',
+    })!;
+    expect(db.getMeta('vault_master_key_v1')).toContain('"mode":"dpapi"');
+
+    // 3. Main-process copy with auto-clear clears clipboard once timeout fires
+    vi.useFakeTimers();
+    try {
+      expect(vault.copyPasswordWithAutoClear(saved.id, 500)).toBe(true);
+      expect(mockClipboard.text).toBe('TopSecret!2026');
+      await vi.advanceTimersByTimeAsync(600);
+      expect(mockClipboard.text).toBe('');
+    } finally {
+      vi.useRealTimers();
+      vault.dispose();
+    }
 
     db.close();
   });

@@ -1,6 +1,32 @@
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 
 export type IpcTrustPolicy = 'chrome' | 'privileged' | 'internal' | 'passwords' | 'web';
+
+const CHROME_HTML_FILES = ['chrome.html', 'overlay.html', 'contextmenu.html'] as const;
+
+let trustedRendererOutDir: string | null = null;
+const trustedChromeWebContentsIds = new Set<number>();
+
+export function setTrustedRendererOutDir(dir: string | null): void {
+  trustedRendererOutDir = dir ? resolve(dir) : null;
+}
+
+export function registerTrustedChromeWebContents(webContentsId: number): void {
+  if (typeof webContentsId === 'number' && webContentsId > 0) {
+    trustedChromeWebContentsIds.add(webContentsId);
+  }
+}
+
+export function unregisterTrustedChromeWebContents(webContentsId: number): void {
+  trustedChromeWebContentsIds.delete(webContentsId);
+}
+
+export function clearTrustedChromeRegistryForTests(): void {
+  trustedRendererOutDir = null;
+  trustedChromeWebContentsIds.clear();
+}
 
 export function getTrustedSenderUrl(event: IpcMainInvokeEvent | IpcMainEvent): string {
   try {
@@ -15,11 +41,21 @@ export function isChromeSenderUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl);
     if (u.protocol === 'file:') {
-      return u.pathname.endsWith('/chrome.html') || u.pathname.endsWith('/contextmenu.html');
+      if (trustedRendererOutDir) {
+        try {
+          const actualPath = resolve(fileURLToPath(u)).toLowerCase();
+          return CHROME_HTML_FILES.some(
+            (name) => resolve(join(trustedRendererOutDir!, name)).toLowerCase() === actualPath,
+          );
+        } catch {
+          return false;
+        }
+      }
+      return CHROME_HTML_FILES.some((name) => u.pathname.endsWith(`/${name}`));
     }
     const devUrl = process.env.ELECTRON_RENDERER_URL;
     if (devUrl && rawUrl.startsWith(devUrl)) {
-      return u.pathname === '/chrome.html' || u.pathname === '/contextmenu.html';
+      return CHROME_HTML_FILES.some((name) => u.pathname === `/${name}`);
     }
     return false;
   } catch {
@@ -76,5 +112,13 @@ export function assertIpcSender(
   const senderUrl = getTrustedSenderUrl(event);
   if (!isSenderAllowedByUrl(senderUrl, policy)) {
     throw new Error(`[Security] Blocked IPC "${channel}" from untrusted origin: ${senderUrl || '(empty)'}`);
+  }
+  if (trustedChromeWebContentsIds.size > 0) {
+    const senderId = (event.sender as { id?: number } | undefined)?.id;
+    const needsTrustedChromeId =
+      policy === 'chrome' || (policy === 'privileged' && isChromeSenderUrl(senderUrl));
+    if (needsTrustedChromeId && (typeof senderId !== 'number' || !trustedChromeWebContentsIds.has(senderId))) {
+      throw new Error(`[Security] Blocked IPC "${channel}" from unregistered Chrome WebContents #${String(senderId)}`);
+    }
   }
 }

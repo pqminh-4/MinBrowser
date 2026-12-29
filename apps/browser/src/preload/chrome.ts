@@ -2,19 +2,23 @@ import { contextBridge, ipcRenderer } from 'electron';
 import {
   IPC,
   type AiProviderId,
+  type BookmarkEntry,
   type BrowserSettings,
   type BrowserSnapshot,
   type ChromeContextMenuRequest,
   type CollectionItemRecord,
   type CollectionRecord,
   type DownloadActionResult,
+  type EcoUpdatePayload,
   type ExtensionPopupAnchor,
   type InstalledPwaApp,
   type OmniboxSuggestion,
+  type OverlayOpenRequest,
   type ProfileRecord,
   type ReadingListItem,
   type SiteInfoSnapshot,
   type SitePermissionDecision,
+  type TabHoverPreviewPayload,
   type TaskManagerRow,
   type WebPanelItem,
   type Workspace,
@@ -27,6 +31,14 @@ const chromeApi = {
     ipcRenderer.on(IPC.STATE_UPDATED, listener);
     return () => ipcRenderer.removeListener(IPC.STATE_UPDATED, listener);
   },
+  onEcoUpdated: (cb: (payload: EcoUpdatePayload) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: EcoUpdatePayload) => cb(payload);
+    ipcRenderer.on(IPC.ECO_UPDATED, listener);
+    return () => ipcRenderer.removeListener(IPC.ECO_UPDATED, listener);
+  },
+  setSidebarHoverExpanded: (expanded: boolean) => ipcRenderer.invoke(IPC.SIDEBAR_HOVER_EXPAND, expanded),
+  getTabHoverThumbnail: (tabId: string): Promise<string | null> =>
+    ipcRenderer.invoke(IPC.TAB_HOVER_THUMBNAIL, tabId),
   onFocusOmnibox: (cb: () => void) => {
     const listener = () => cb();
     ipcRenderer.on(IPC.SHORTCUT_FOCUS_OMNIBOX, listener);
@@ -114,6 +126,7 @@ const chromeApi = {
   toggleWebPanel: (panelId: string) => ipcRenderer.invoke(IPC.WEBPANEL_TOGGLE, panelId),
   addWebPanel: (payload: { title: string; url: string; icon?: WebPanelItem['icon'] }): Promise<WebPanelItem | null> =>
     ipcRenderer.invoke(IPC.WEBPANEL_ADD, payload),
+  closeSidePanel: () => ipcRenderer.invoke(IPC.SIDE_PANEL_CLOSE),
 
   closePeek: () => ipcRenderer.invoke(IPC.PEEK_CLOSE),
   promotePeekToTab: () => ipcRenderer.invoke(IPC.PEEK_PROMOTE_TO_TAB),
@@ -140,8 +153,30 @@ const chromeApi = {
     ipcRenderer.invoke(IPC.OMNIBOX_SUGGEST, query),
   getRemoteOmniboxSuggestions: (query: string): Promise<OmniboxSuggestion[]> =>
     ipcRenderer.invoke(IPC.OMNIBOX_SUGGEST_REMOTE, query),
-  openOverlay: () => ipcRenderer.invoke(IPC.OVERLAY_OPEN),
+  openOverlay: (req?: OverlayOpenRequest) => ipcRenderer.invoke(IPC.OVERLAY_OPEN, req),
   closeOverlay: () => ipcRenderer.invoke(IPC.OVERLAY_CLOSE),
+  showTabHoverPreview: (payload: TabHoverPreviewPayload) => ipcRenderer.invoke(IPC.TAB_HOVER_SHOW, payload),
+  hideTabHoverPreview: () => ipcRenderer.invoke(IPC.TAB_HOVER_HIDE),
+  onOverlayRender: (cb: (req: OverlayOpenRequest | null) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, req: OverlayOpenRequest | null) => cb(req);
+    ipcRenderer.on(IPC.OVERLAY_RENDER, listener);
+    return () => ipcRenderer.removeListener(IPC.OVERLAY_RENDER, listener);
+  },
+  onOverlayClosed: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on(IPC.OVERLAY_CLOSED_NOTIFY, listener);
+    return () => ipcRenderer.removeListener(IPC.OVERLAY_CLOSED_NOTIFY, listener);
+  },
+  onTabHoverShow: (cb: (payload: TabHoverPreviewPayload) => void) => {
+    const listener = (_e: Electron.IpcRendererEvent, payload: TabHoverPreviewPayload) => cb(payload);
+    ipcRenderer.on(IPC.TAB_HOVER_SHOW, listener);
+    return () => ipcRenderer.removeListener(IPC.TAB_HOVER_SHOW, listener);
+  },
+  onTabHoverHide: (cb: () => void) => {
+    const listener = () => cb();
+    ipcRenderer.on(IPC.TAB_HOVER_HIDE, listener);
+    return () => ipcRenderer.removeListener(IPC.TAB_HOVER_HIDE, listener);
+  },
 
   toggleSiteShield: (domain: string): Promise<boolean> =>
     ipcRenderer.invoke(IPC.SHIELD_TOGGLE_SITE, domain),
@@ -159,6 +194,11 @@ const chromeApi = {
     ipcRenderer.invoke(IPC.SETTINGS_UPDATE, patch),
   toggleBookmark: (payload: { title: string; url: string; favicon: string | null }): Promise<boolean> =>
     ipcRenderer.invoke(IPC.BOOKMARK_TOGGLE, payload),
+  updateBookmark: (
+    id: string,
+    patch: { title?: string; url?: string; folder?: string },
+  ): Promise<{ ok: boolean; error?: string; bookmarks: BookmarkEntry[] }> =>
+    ipcRenderer.invoke(IPC.BOOKMARK_UPDATE, id, patch),
 
   // Site Info, Translate & Read Aloud
   getSiteInfo: (): Promise<SiteInfoSnapshot | null> => ipcRenderer.invoke(IPC.SITE_INFO_GET),

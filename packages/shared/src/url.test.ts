@@ -4,6 +4,7 @@ import {
   extractHostname,
   formatDisplayUrl,
   normalizeUserUrl,
+  normalizeVietnameseSearchText,
   resolveOmniboxInput,
 } from './url';
 
@@ -73,5 +74,11 @@ describe('extractHostname & formatDisplayUrl', () => {
     expect(formatDisplayUrl('min://newtab')).toBe('');
     expect(formatDisplayUrl('https://www.linear.app/')).toBe('linear.app');
     expect(formatDisplayUrl('https://www.linear.app/features')).toBe('linear.app/features');
+  });
+
+  it('normalizes Vietnamese diacritics and đ/Đ for search (P1-17)', () => {
+    expect(normalizeVietnameseSearchText('Đà Nẵng — Thời tiết hôm nay')).toBe('da nang — thoi tiet hom nay');
+    expect(normalizeVietnameseSearchText('ĐỔI MẬT KHẨU')).toBe('doi mat khau');
+    expect(normalizeVietnameseSearchText('Tiếng Việt')).toBe('tieng viet');
   });
 });

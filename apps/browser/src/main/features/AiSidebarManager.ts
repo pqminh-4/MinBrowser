@@ -14,6 +14,8 @@ export type AiQuickAction = 'summarize' | 'explain-selection' | 'ask-page';
 
 export interface AiSidebarDeps {
   preloadDir: string;
+  partition?: string;
+  getBackgroundColor?: () => string;
   shield: ShieldManager;
   permissions: PermissionManager;
   attachPopupsAndMenu: (wc: WebContents) => void;
@@ -56,7 +58,7 @@ export class AiSidebarManager {
     const existing = this.views.get(provider);
     if (existing && !existing.webContents.isDestroyed()) return existing;
 
-    const ses = session.fromPartition('persist:min-ai-assistant');
+    const ses = session.fromPartition(this.deps.partition || 'persist:min-ai-assistant');
     this.deps.shield.attachToSession(ses);
     this.deps.permissions.attachToSession(ses);
 
@@ -69,7 +71,7 @@ export class AiSidebarManager {
         sandbox: true,
       },
     });
-    view.setBackgroundColor('#151A20');
+    view.setBackgroundColor(this.deps.getBackgroundColor?.() ?? '#1A2130');
     const wc = view.webContents;
 
     // Strip Electron/MinBrowser tokens from UA so Google/OpenAI OAuth sign-in never blocks
@@ -192,12 +194,13 @@ export class AiSidebarManager {
         : `I am currently viewing "${title}" (${url}). Use this page content as context to answer my questions:\n\n${content}`;
     }
 
-    // Always put prompt on clipboard as reliable fallback if user isn't logged in yet
-    clipboard.writeText(prompt);
-
     const injected = await this.injectPromptIntoComposer(aiView.webContents, prompt);
+    // Only touch user clipboard when direct composer injection fails (e.g. user not logged in yet)
+    if (!injected) {
+      clipboard.writeText(prompt);
+    }
     aiView.webContents.focus();
-    return { injected, copiedToClipboard: true };
+    return { injected, copiedToClipboard: !injected };
   }
 
   private async injectPromptIntoComposer(aiWc: WebContents, prompt: string): Promise<boolean> {

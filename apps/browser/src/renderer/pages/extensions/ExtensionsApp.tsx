@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-solid';
 import type { ExtensionRecord } from '@minbrowser/shared';
-import { ConfirmDialog, ToggleSwitch } from '../shared/InternalComponents';
+import { ConfirmDialog, EmptyState, ToggleSwitch } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 export const ExtensionsApp: Component = () => {
@@ -25,23 +25,18 @@ export const ExtensionsApp: Component = () => {
 
   const { api, dict, isIncognito } = useInternalPage(
     (d) => d.extensions.title,
-    (snap) => {
-      setStore('items', reconcile(snap.extensions, { key: 'id' }));
-    },
+    (snap) => setStore('items', reconcile(snap.extensions, { key: 'id' })),
   );
 
   const refresh = async () => {
     try {
-      const list = await api.listExtensions();
-      setStore('items', reconcile(list, { key: 'id' }));
+      setStore('items', reconcile(await api.listExtensions(), { key: 'id' }));
     } catch {
       // Ignore
     }
   };
 
-  onMount(() => {
-    void refresh();
-  });
+  onMount(() => void refresh());
 
   const handleInstallCrx = async () => {
     setErrorMsg('');
@@ -87,17 +82,17 @@ export const ExtensionsApp: Component = () => {
   return (
     <div class="page-shell">
       <div class="page-container">
-        <div class="page-header" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-end', gap: '12px', 'flex-wrap': 'wrap' }}>
+        <div class="page-header">
           <div>
             <h1>{dict().extensions.title}</h1>
             <p>{dict().extensions.subtitle}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div class="page-header-actions">
             <button class="action-btn" onClick={handleInstallCrx}>
               <Package size={14} />
               <span>{dict().extensions.installCrx}</span>
             </button>
-            <button class="chip-btn" style={{ height: '32px' }} onClick={handleInstallUnpacked}>
+            <button class="chip-btn" onClick={handleInstallUnpacked}>
               <FolderOpen size={14} />
               <span>{dict().extensions.installUnpacked}</span>
             </button>
@@ -119,48 +114,40 @@ export const ExtensionsApp: Component = () => {
           </div>
         </Show>
 
-        <div style={{ display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
-          <Show
-            when={store.items.length > 0}
-            fallback={
-              <div class="card-section" style={{ 'text-align': 'center', padding: '42px 24px', color: 'var(--text-secondary)' }}>
-                {dict().extensions.empty}
-              </div>
-            }
-          >
+        <Show
+          when={store.items.length > 0}
+          fallback={<EmptyState icon={<Puzzle size={18} />} message={dict().extensions.empty} />}
+        >
+          <div class="hairline-group">
             <For each={store.items}>
               {(ext) => {
                 const isExpanded = () => expandedId() === ext.id;
                 const isBusy = () => busyId() === ext.id;
 
                 return (
-                  <div class="card-section" style={{ padding: '16px 18px', gap: '12px' }}>
+                  <div class="list-row" style={{ 'flex-direction': 'column', 'align-items': 'stretch', gap: '12px' }}>
                     <div style={{ display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '14px' }}>
                       <div style={{ display: 'flex', 'align-items': 'center', gap: '12px', 'min-width': 0 }}>
                         <div class="ext-icon-box">
                           <Show when={ext.iconDataUrl} fallback={<Puzzle size={18} color="var(--accent)" />}>
-                            <img src={ext.iconDataUrl!} alt="" style={{ width: '24px', height: '24px', 'object-fit': 'contain' }} />
+                            <img src={ext.iconDataUrl!} alt="" style={{ width: '22px', height: '22px', 'object-fit': 'contain' }} />
                           </Show>
                         </div>
-                        <div style={{ 'min-width': 0 }}>
-                          <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-                            <span style={{ 'font-weight': 600 }}>{ext.name}</span>
+                        <div class="list-row-body">
+                          <div style={{ display: 'flex', 'align-items': 'center', gap: '7px', 'flex-wrap': 'wrap' }}>
+                            <span class="list-row-title">{ext.name}</span>
                             <span class="tabular" style={{ 'font-size': '11px', color: 'var(--text-muted)' }}>
-                              v{ext.version}
+                              v{ext.version} · MV{ext.manifestVersion}
                             </span>
-                            <span class="badge-pill">MV{ext.manifestVersion}</span>
-                            <span class="badge-pill">{ext.source.toUpperCase()}</span>
                             <span class="badge-pill" classList={{ ok: ext.enabled }}>
                               {ext.enabled ? dict().extensions.enabled : dict().extensions.disabled}
                             </span>
                           </div>
-                          <div style={{ 'font-size': '12px', color: 'var(--text-secondary)', 'margin-top': '2px' }}>
-                            {ext.description || ext.path}
-                          </div>
+                          <div class="list-row-meta">{ext.description || ext.path}</div>
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-shrink': 0 }}>
+                      <div class="list-row-actions">
                         <Show when={ext.enabled && ext.popupPath}>
                           <button class="chip-btn" onClick={() => void api.openExtensionPopup(ext.id)}>
                             <ExternalLink size={12} />
@@ -207,10 +194,8 @@ export const ExtensionsApp: Component = () => {
 
                     <Show when={isExpanded()}>
                       <div style={{ 'border-top': '1px solid var(--border-hairline)', 'padding-top': '12px', display: 'flex', 'flex-direction': 'column', gap: '10px', 'font-size': '12px' }}>
-                        <div class="setting-row" style={{ padding: '4px 0', border: 'none' }}>
-                          <div>
-                            <div class="setting-label">{dict().extensions.allowFileAccess}</div>
-                          </div>
+                        <div style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center' }}>
+                          <span class="setting-label">{dict().extensions.allowFileAccess}</span>
                           <ToggleSwitch
                             checked={ext.allowFileAccess}
                             disabled={isBusy()}
@@ -221,10 +206,8 @@ export const ExtensionsApp: Component = () => {
                             }
                           />
                         </div>
-                        <div class="setting-row" style={{ padding: '4px 0' }}>
-                          <div>
-                            <div class="setting-label">{dict().extensions.allowInIncognito}</div>
-                          </div>
+                        <div style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'center' }}>
+                          <span class="setting-label">{dict().extensions.allowInIncognito}</span>
                           <ToggleSwitch
                             checked={ext.allowInIncognito}
                             disabled={isBusy()}
@@ -245,7 +228,7 @@ export const ExtensionsApp: Component = () => {
                           </button>
                         </div>
                         <div>
-                          <div style={{ color: 'var(--text-muted)', 'margin-bottom': '4px' }}>
+                          <div style={{ color: 'var(--text-muted)', 'margin-bottom': '6px' }}>
                             {dict().extensions.permissionsLabel}:
                           </div>
                           <Show
@@ -265,8 +248,8 @@ export const ExtensionsApp: Component = () => {
                 );
               }}
             </For>
-          </Show>
-        </div>
+          </div>
+        </Show>
       </div>
 
       <ConfirmDialog

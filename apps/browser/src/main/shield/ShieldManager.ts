@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Session } from 'electron';
 import {
@@ -143,6 +143,7 @@ export function buildIsolatedCustomCss(selectors: string[]): string {
 
 export class ShieldManager {
   private readonly cacheDir: string;
+  private readonly rawListsCacheDir: string;
   private readonly snapshotPath: string;
   private readonly metaPath: string;
   private readonly db: MinDatabase;
@@ -158,6 +159,10 @@ export class ShieldManager {
   private webContentsToTabDomain = new Map<number, { tabId: string; domain: string }>();
   private perTabBlocked = new Map<string, number>();
   private perTabRecent = new Map<string, BlockedItemRecord[]>();
+
+  // In-memory hot caches eliminating synchronous SQLite queries on every webRequest
+  private siteOverrideCache = new Map<string, boolean>();
+  private siteBlockScriptsCache = new Set<string>();
 
   // Tracks domains recently auto-upgraded to HTTPS & domains that fell back to HTTP
   private recentHttpsUpgrades = new Map<string, number>();
@@ -181,6 +186,7 @@ export class ShieldManager {
     onStatsChanged: () => void,
   ) {
     this.cacheDir = join(dataDir, 'shield');
+    this.rawListsCacheDir = join(this.cacheDir, 'lists-cache');
     this.snapshotPath = join(this.cacheDir, 'engine.dat');
     this.metaPath = join(this.cacheDir, 'lists-meta.json');
     this.db = db;
@@ -189,7 +195,40 @@ export class ShieldManager {
     this.totalBlocked = db.getTotalBlockedCount();
 
     mkdirSync(this.cacheDir, { recursive: true });
+    mkdirSync(this.rawListsCacheDir, { recursive: true });
+    this.syncPolicyCachesFromDb();
     this.initEngine();
+  }
+
+  public syncPolicyCachesFromDb(): void {
+    this.siteOverrideCache.clear();
+    for (const row of this.db.listAllShieldOverrides()) {
+      this.siteOverrideCache.set(row.domain.toLowerCase(), row.enabled);
+    }
+    this.siteBlockScriptsCache.clear();
+    for (const domain of this.db.listAllScriptBlockedSites()) {
+      this.siteBlockScriptsCache.add(domain.toLowerCase());
+    }
+  }
+
+  public isScriptsBlockedForDomain(domain: string): boolean {
+    if (!domain || domain.startsWith('min://')) return false;
+    return this.siteBlockScriptsCache.has(domain.toLowerCase());
+  }
+
+  public setSiteBlockScripts(domain: string, blocked: boolean): void {
+    const clean = domain.toLowerCase();
+    this.db.setSiteBlockScripts(clean, blocked);
+    if (blocked) this.siteBlockScriptsCache.add(clean);
+    else this.siteBlockScriptsCache.delete(clean);
+    this.onStatsChanged();
+  }
+
+  public removeSiteOverride(domain: string): void {
+    const clean = domain.toLowerCase();
+    this.db.removeShieldSiteOverride(clean);
+    this.siteOverrideCache.delete(clean);
+    this.onStatsChanged();
   }
 
   private initEngine(): void {
@@ -263,13 +302,133 @@ export class ShieldManager {
     }
   }
 
+  private sanitizeCacheId(id: string): string {
+    return id.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 80) || 'list';
+  }
+
+  private async compileAndSwapRules(collectedRules: string[], activeNames: string[], updatedAt: number): Promise<boolean> {
+    if (!this.nativeMod) return false;
+    const t0 = performance.now();
+    let serialized: Buffer;
+    if (this.nativeModulePath) {
+      try {
+        serialized = await compileFilterRulesOffThread(this.nativeModulePath, collectedRules);
+      } catch (workerErr) {
+        console.warn('[Shield] Worker compile fallback to main thread:', workerErr);
+        const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
+        serialized = fallbackEngine.serialize();
+      }
+    } else {
+      const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
+      serialized = fallbackEngine.serialize();
+    }
+
+    const compiled = this.nativeMod.MinAdblockEngine.fromSerialized(serialized);
+    const tmpSnap = `${this.snapshotPath}.tmp`;
+    writeFileSync(tmpSnap, serialized);
+    renameSync(tmpSnap, this.snapshotPath);
+
+    this.engine = compiled;
+    this.ruleCount = collectedRules.length;
+    this.listsUpdatedAt = updatedAt;
+    this.activeLists = activeNames;
+    this.engineLoadMs = Math.round(performance.now() - t0);
+
+    const tmpMeta = `${this.metaPath}.tmp`;
+    writeFileSync(
+      tmpMeta,
+      JSON.stringify(
+        {
+          ruleCount: this.ruleCount,
+          updatedAt: this.listsUpdatedAt,
+          activeLists: this.activeLists,
+        },
+        null,
+        2,
+      ),
+      'utf-8',
+    );
+    renameSync(tmpMeta, this.metaPath);
+    this.onStatsChanged();
+    return true;
+  }
+
+  /**
+   * Recompiles the adblock engine strictly from local cached lists + user's custom rules,
+   * working instantaneously even when completely offline without re-fetching 7 remote lists.
+   */
+  public async recompileFromCacheAndCustomRules(): Promise<{ updated: boolean; ruleCount: number }> {
+    if (this.isUpdating || !this.nativeMod) {
+      return { updated: false, ruleCount: this.ruleCount };
+    }
+    this.isUpdating = true;
+    try {
+      const settings = this.getSettings();
+      const targetLists = FILTER_LIST_SOURCES.filter((src) => {
+        if (src.category === 'annoyances' && !settings.shieldBlockCookies) return false;
+        if (src.category === 'youtube' && !settings.shieldYoutubeScriptlets) return false;
+        return true;
+      });
+      const customLists = this.db.listCustomFilterLists().filter((l) => l.enabled && /^https?:\/\//i.test(l.url));
+      const allSources = [
+        ...targetLists.map((src) => ({ id: src.id, name: src.name })),
+        ...customLists.map((c) => ({ id: c.id, name: c.name })),
+      ];
+
+      const collectedRules: string[] = [...BUILTIN_BASELINE_RULES];
+      const activeNames: string[] = ['Baseline'];
+
+      for (const r of this.db.listCustomNetworkRules()) {
+        if (r.enabled && r.rule.trim()) collectedRules.push(r.rule.trim());
+      }
+
+      const expectedIds = new Set(allSources.map((s) => this.sanitizeCacheId(s.id)));
+      for (const src of allSources) {
+        const cachePath = join(this.rawListsCacheDir, `${this.sanitizeCacheId(src.id)}.txt`);
+        if (existsSync(cachePath)) {
+          try {
+            const raw = readFileSync(cachePath, 'utf-8');
+            const lines = raw
+              .split(/\r?\n/)
+              .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
+            collectedRules.push(...lines);
+            activeNames.push(src.name);
+          } catch {
+            // Ignore unreadable cache file
+          }
+        }
+      }
+
+      // If no cached lists exist yet but cache directory has files from earlier fetches, include matching ones only
+      if (activeNames.length === 1 && existsSync(this.rawListsCacheDir)) {
+        for (const f of readdirSync(this.rawListsCacheDir)) {
+          const base = f.replace(/\.txt$/, '');
+          if (expectedIds.has(base)) {
+            const lines = readFileSync(join(this.rawListsCacheDir, f), 'utf-8')
+              .split(/\r?\n/)
+              .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
+            collectedRules.push(...lines);
+          }
+        }
+      }
+
+      const ok = await this.compileAndSwapRules(collectedRules, activeNames, this.listsUpdatedAt ?? Date.now());
+      return { updated: ok, ruleCount: this.ruleCount };
+    } catch (err) {
+      console.warn('[Shield] Local cache recompile failed:', err);
+      return { updated: false, ruleCount: this.ruleCount };
+    } finally {
+      this.isUpdating = false;
+    }
+  }
+
   /**
    * Called when user toggles `shieldBlockCookies` or `shieldYoutubeScriptlets`
    * so compiled community filter lists stay aligned with settings.
    */
   public onFilterSettingsChanged(): void {
     if (!this.nativeMod) return;
-    void this.updateFilterLists();
+    void this.recompileFromCacheAndCustomRules();
   }
 
   public async updateFilterLists(): Promise<{ updated: boolean; ruleCount: number }> {
@@ -290,8 +449,9 @@ export class ShieldManager {
       const collectedRules: string[] = [...BUILTIN_BASELINE_RULES];
 
       // Include user's enabled custom manual rules
-      for (const r of this.db.listCustomNetworkRules()) {
-        if (r.enabled && r.rule.trim()) collectedRules.push(r.rule.trim());
+      const customRules = this.db.listCustomNetworkRules().filter((r) => r.enabled && r.rule.trim());
+      for (const r of customRules) {
+        collectedRules.push(r.rule.trim());
       }
 
       // Include user's enabled custom remote filter lists
@@ -319,8 +479,17 @@ export class ShieldManager {
         }),
       );
 
-      for (const r of results) {
+      mkdirSync(this.rawListsCacheDir, { recursive: true });
+      for (let i = 0; i < results.length; i++) {
+        const r = results[i];
+        const src = allSources[i];
+        const cacheFile = join(this.rawListsCacheDir, `${this.sanitizeCacheId(src.id)}.txt`);
         if (r.status === 'fulfilled') {
+          try {
+            writeFileSync(cacheFile, r.value.text, 'utf-8');
+          } catch {
+            // Ignore cache write errors
+          }
           const lines = r.value.text
             .split(/\r?\n/)
             .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
@@ -329,53 +498,24 @@ export class ShieldManager {
           if (r.value.src.isCustom) {
             this.db.updateCustomFilterListStats(r.value.src.id, lines.length, Date.now());
           }
+        } else if (existsSync(cacheFile)) {
+          // Offline fallback: preserve previously cached list so custom rules still compile cleanly
+          try {
+            const cachedText = readFileSync(cacheFile, 'utf-8');
+            const lines = cachedText
+              .split(/\r?\n/)
+              .filter((line) => line.length > 0 && !line.startsWith('!') && !line.startsWith('['));
+            collectedRules.push(...lines);
+            fetchedNames.push(src.name);
+          } catch {
+            // Ignore
+          }
         }
       }
 
-      if (fetchedNames.length > 1) {
-        const t0 = performance.now();
-        let serialized: Buffer;
-        if (this.nativeModulePath) {
-          try {
-            serialized = await compileFilterRulesOffThread(this.nativeModulePath, collectedRules);
-          } catch (workerErr) {
-            console.warn('[Shield] Worker compile fallback to main thread:', workerErr);
-            const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
-            serialized = fallbackEngine.serialize();
-          }
-        } else {
-          const fallbackEngine = this.nativeMod.MinAdblockEngine.fromRules(collectedRules);
-          serialized = fallbackEngine.serialize();
-        }
-
-        const compiled = this.nativeMod.MinAdblockEngine.fromSerialized(serialized);
-        const tmpSnap = `${this.snapshotPath}.tmp`;
-        writeFileSync(tmpSnap, serialized);
-        renameSync(tmpSnap, this.snapshotPath);
-
-        this.engine = compiled;
-        this.ruleCount = collectedRules.length;
-        this.listsUpdatedAt = Date.now();
-        this.activeLists = fetchedNames;
-        this.engineLoadMs = Math.round(performance.now() - t0);
-
-        const tmpMeta = `${this.metaPath}.tmp`;
-        writeFileSync(
-          tmpMeta,
-          JSON.stringify(
-            {
-              ruleCount: this.ruleCount,
-              updatedAt: this.listsUpdatedAt,
-              activeLists: this.activeLists,
-            },
-            null,
-            2,
-          ),
-          'utf-8',
-        );
-        renameSync(tmpMeta, this.metaPath);
-        this.onStatsChanged();
-        return { updated: true, ruleCount: this.ruleCount };
+      if (fetchedNames.length > 1 || customRules.length > 0) {
+        const ok = await this.compileAndSwapRules(collectedRules, fetchedNames, Date.now());
+        return { updated: ok, ruleCount: this.ruleCount };
       }
       return { updated: false, ruleCount: this.ruleCount };
     } catch (err) {
@@ -409,14 +549,16 @@ export class ShieldManager {
     const settings = this.getSettings();
     if (!settings.shieldEnabled) return false;
     if (!domain || domain.startsWith('min://')) return false;
-    const override = this.db.getShieldSiteOverride(domain);
-    return override === null ? true : override;
+    const override = this.siteOverrideCache.get(domain.toLowerCase());
+    return override === undefined ? true : override;
   }
 
   public toggleSiteShield(domain: string): boolean {
-    const current = this.isEnabledForDomain(domain);
+    const clean = domain.toLowerCase();
+    const current = this.isEnabledForDomain(clean);
     const next = !current;
-    this.db.setShieldSiteOverride(domain, next);
+    this.db.setShieldSiteOverride(clean, next);
+    this.siteOverrideCache.set(clean, next);
     this.onStatsChanged();
     return next;
   }
@@ -500,45 +642,49 @@ export class ShieldManager {
       }
 
       // 1. MainFrame URL debouncing/AMP stripping, tracker param stripping & optional HTTPS upgrade
+      // Strictly guard on GET so form POST payloads are never lost by a 307/302 redirect
       if (details.resourceType === 'mainFrame') {
-        let nextUrl = details.url;
-        let redirected = false;
+        const isGet = (details.method || 'GET').toUpperCase() === 'GET';
+        if (isGet) {
+          let nextUrl = details.url;
+          let redirected = false;
 
-        if (settings.shieldDebounceUrls) {
-          const debounced = debounceAndStripAmpUrl(nextUrl);
-          if (debounced && debounced !== nextUrl) {
-            nextUrl = debounced;
-            redirected = true;
+          if (settings.shieldDebounceUrls) {
+            const debounced = debounceAndStripAmpUrl(nextUrl);
+            if (debounced && debounced !== nextUrl) {
+              nextUrl = debounced;
+              redirected = true;
+            }
           }
-        }
 
-        if (settings.shieldStripUrlParams) {
-          const stripped = this.stripUrl(nextUrl);
-          if (stripped && stripped !== nextUrl) {
-            nextUrl = stripped;
-            redirected = true;
+          if (settings.shieldStripUrlParams) {
+            const stripped = this.stripUrl(nextUrl);
+            if (stripped && stripped !== nextUrl) {
+              nextUrl = stripped;
+              redirected = true;
+            }
           }
-        }
 
-        if (settings.shieldHttpsOnly && nextUrl.startsWith('http://')) {
-          const upgraded = this.shouldUpgradeToHttps(nextUrl);
-          if (upgraded) {
-            nextUrl = upgraded;
-            redirected = true;
+          if (settings.shieldHttpsOnly && nextUrl.startsWith('http://')) {
+            const upgraded = this.shouldUpgradeToHttps(nextUrl);
+            if (upgraded) {
+              nextUrl = upgraded;
+              redirected = true;
+            }
           }
-        }
 
-        if (redirected) {
-          callback({ redirectURL: nextUrl });
-          return;
+          if (redirected) {
+            callback({ redirectURL: nextUrl });
+            return;
+          }
         }
 
         callback({ cancel: false });
         return;
       }
 
-      // Per-site JavaScript blocker
-      if (details.resourceType === 'script' && this.db.getSiteBlockScripts(pageDomain)) {
+      // Per-site JavaScript blocker (O(1) RAM cache lookup)
+      if (details.resourceType === 'script' && this.isScriptsBlockedForDomain(pageDomain)) {
         this.recordBlocked(wcInfo?.tabId ?? null, details.url, 'script');
         callback({ cancel: true });
         return;
@@ -567,12 +713,21 @@ export class ShieldManager {
     ses.webRequest.onBeforeSendHeaders({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
       const settings = this.getSettings();
       const headers = { ...details.requestHeaders };
-      if (settings.shieldEnabled && settings.shieldGpcEnabled) {
+      const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
+      const pageDomain =
+        details.resourceType === 'mainFrame'
+          ? extractHostname(details.url)
+          : wcInfo?.domain || extractHostname(details.referrer || details.url);
+
+      if (!this.isEnabledForDomain(pageDomain)) {
+        callback({ requestHeaders: headers });
+        return;
+      }
+
+      if (settings.shieldGpcEnabled) {
         headers['Sec-GPC'] = '1';
       }
-      if (settings.shieldEnabled && settings.shieldBlockThirdPartyCookies && details.resourceType !== 'mainFrame') {
-        const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
-        const pageDomain = wcInfo?.domain || extractHostname(details.referrer || '');
+      if (settings.shieldBlockThirdPartyCookies && details.resourceType !== 'mainFrame') {
         const reqDomain = extractHostname(details.url);
         if (pageDomain && reqDomain && !isSameSiteApprox(pageDomain, reqDomain)) {
           delete headers['Cookie'];
@@ -589,18 +744,26 @@ export class ShieldManager {
         callback({ cancel: false });
         return;
       }
+      const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
+      const pageDomain =
+        details.resourceType === 'mainFrame'
+          ? extractHostname(details.url)
+          : wcInfo?.domain || extractHostname(details.referrer || details.url);
+
+      if (!this.isEnabledForDomain(pageDomain)) {
+        callback({ cancel: false });
+        return;
+      }
+
       const headers = details.responseHeaders ? { ...details.responseHeaders } : {};
       let modified = false;
 
       if (details.resourceType === 'mainFrame') {
-        const domain = extractHostname(details.url);
-        if (domain && this.db.getSiteBlockScripts(domain)) {
+        if (pageDomain && this.isScriptsBlockedForDomain(pageDomain)) {
           headers['Content-Security-Policy'] = [...(headers['Content-Security-Policy'] ?? []), "script-src 'none'"];
           modified = true;
         }
       } else if (settings.shieldBlockThirdPartyCookies) {
-        const wcInfo = details.webContentsId ? this.webContentsToTabDomain.get(details.webContentsId) : undefined;
-        const pageDomain = wcInfo?.domain || extractHostname(details.referrer || '');
         const reqDomain = extractHostname(details.url);
         if (pageDomain && reqDomain && !isSameSiteApprox(pageDomain, reqDomain)) {
           for (const key of Object.keys(headers)) {

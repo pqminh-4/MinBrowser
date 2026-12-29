@@ -17,9 +17,9 @@ export interface ForgetfulDeps {
 export class ForgetfulBrowsingManager {
   private readonly deps: ForgetfulDeps;
   private readonly graceDelayMs: number;
-  // tabId -> { ses, origin, domain }
-  private tabOrigins = new Map<string, { ses: Session; origin: string; domain: string }>();
-  // `${origin}` -> pending cleanup timer
+  // tabKey -> { ses, partition, origin, domain }
+  private tabOrigins = new Map<string, { ses: Session; partition: string; origin: string; domain: string }>();
+  // `${partition}|${origin}` -> pending cleanup timer
   private pendingTimers = new Map<string, NodeJS.Timeout>();
 
   constructor(deps: ForgetfulDeps) {
@@ -37,51 +37,56 @@ export class ForgetfulBrowsingManager {
     }
   }
 
-  private hasActiveTabForOrigin(origin: string): boolean {
+  private scopeKey(partition: string, origin: string): string {
+    return `${partition}|${origin}`;
+  }
+
+  private hasActiveTabForScope(partition: string, origin: string): boolean {
     for (const info of this.tabOrigins.values()) {
-      if (info.origin === origin) return true;
+      if (info.partition === partition && info.origin === origin) return true;
     }
     return false;
   }
 
-  private cancelPending(origin: string): void {
-    const existing = this.pendingTimers.get(origin);
+  private cancelPending(key: string): void {
+    const existing = this.pendingTimers.get(key);
     if (existing) {
       clearTimeout(existing);
-      this.pendingTimers.delete(origin);
+      this.pendingTimers.delete(key);
     }
   }
 
-  private scheduleCleanupIfUnused(ses: Session, origin: string, domain: string): void {
+  private scheduleCleanupIfUnused(ses: Session, partition: string, origin: string, domain: string): void {
     if (!this.deps.isForgetfulDomain(domain)) return;
-    if (this.hasActiveTabForOrigin(origin)) return;
+    if (this.hasActiveTabForScope(partition, origin)) return;
 
-    this.cancelPending(origin);
+    const key = this.scopeKey(partition, origin);
+    this.cancelPending(key);
     const timer = setTimeout(() => {
-      this.pendingTimers.delete(origin);
-      if (!this.hasActiveTabForOrigin(origin) && this.deps.isForgetfulDomain(domain)) {
+      this.pendingTimers.delete(key);
+      if (!this.hasActiveTabForScope(partition, origin) && this.deps.isForgetfulDomain(domain)) {
         void this.deps.clearOriginStorage(ses, origin).catch(() => {});
       }
     }, this.graceDelayMs);
-    this.pendingTimers.set(origin, timer);
+    this.pendingTimers.set(key, timer);
   }
 
-  public trackTabNavigation(tabId: string, ses: Session, nextUrl: string): void {
+  public trackTabNavigation(tabId: string, ses: Session, nextUrl: string, partition = 'default'): void {
     const prev = this.tabOrigins.get(tabId);
     const nextOrigin = this.normalizeOrigin(nextUrl);
 
-    if (prev && prev.origin === nextOrigin) return;
+    if (prev && prev.partition === partition && prev.origin === nextOrigin) return;
 
     if (nextOrigin) {
       const nextDomain = extractHostname(nextOrigin);
-      this.tabOrigins.set(tabId, { ses, origin: nextOrigin, domain: nextDomain });
-      this.cancelPending(nextOrigin);
+      this.tabOrigins.set(tabId, { ses, partition, origin: nextOrigin, domain: nextDomain });
+      this.cancelPending(this.scopeKey(partition, nextOrigin));
     } else {
       this.tabOrigins.delete(tabId);
     }
 
     if (prev) {
-      this.scheduleCleanupIfUnused(prev.ses, prev.origin, prev.domain);
+      this.scheduleCleanupIfUnused(prev.ses, prev.partition, prev.origin, prev.domain);
     }
   }
 
@@ -89,7 +94,7 @@ export class ForgetfulBrowsingManager {
     const prev = this.tabOrigins.get(tabId);
     if (!prev) return;
     this.tabOrigins.delete(tabId);
-    this.scheduleCleanupIfUnused(prev.ses, prev.origin, prev.domain);
+    this.scheduleCleanupIfUnused(prev.ses, prev.partition, prev.origin, prev.domain);
   }
 
   public dispose(): void {

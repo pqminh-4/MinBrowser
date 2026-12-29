@@ -16,7 +16,7 @@ import {
   normalizeUserUrl,
   type SpeedDialItem,
 } from '@minbrowser/shared';
-import nordicBgUrl from '../../assets/nordic-slate-bg.jpg';
+import nordicBgUrl from '../../assets/nordic-slate-bg.webp';
 import { useInternalPage } from '../shared/useInternalPage';
 
 const BRAND_GLYPHS: Record<string, string> = {
@@ -61,7 +61,6 @@ export const NewTabApp: Component = () => {
     (d) => d.newTabTitle,
   );
 
-  // Only tick clock timer when clock is actually visible, at 15s granularity (HH:MM only)
   createEffect(() => {
     if (!settings().newTabShowClock || isIncognito()) return;
     setNow(new Date());
@@ -98,9 +97,7 @@ export const NewTabApp: Component = () => {
 
   const timeString = createMemo(() => {
     const d = now();
-    const hh = String(d.getHours()).padStart(2, '0');
-    const mm = String(d.getMinutes()).padStart(2, '0');
-    return `${hh}:${mm}`;
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   });
 
   const dateString = createMemo(() => formatFriendlyDate(now(), settings().locale));
@@ -178,8 +175,7 @@ export const NewTabApp: Component = () => {
   };
 
   return (
-    <div class="ntp-root">
-      {/* Curated Architectural Backdrop */}
+    <div class="ntp-root" classList={{ 'has-wallpaper': !isIncognito() && settings().newTabWallpaper === 'nordic-mist' }}>
       <Show when={!isIncognito() && settings().newTabWallpaper === 'nordic-mist'}>
         <img class="ntp-backdrop-img" src={nordicBgUrl} alt="" />
         <div class="ntp-scrim" />
@@ -193,11 +189,9 @@ export const NewTabApp: Component = () => {
           when={!isIncognito()}
           fallback={
             <div class="ntp-incognito-card">
-              <EyeOff size={32} color="var(--accent)" />
-              <div style={{ 'font-size': '19px', 'font-weight': 600 }}>{dict().newTab.incognitoTitle}</div>
-              <div style={{ 'font-size': '13px', color: 'var(--text-secondary)', 'line-height': 1.55 }}>
-                {dict().newTab.incognitoDesc}
-              </div>
+              <EyeOff size={28} color="var(--text-secondary)" />
+              <div class="ntp-incognito-title">{dict().newTab.incognitoTitle}</div>
+              <div class="ntp-incognito-desc">{dict().newTab.incognitoDesc}</div>
             </div>
           }
         >
@@ -219,7 +213,11 @@ export const NewTabApp: Component = () => {
             placeholder={dict().searchPlaceholder}
             autofocus
           />
-          <span class="ntp-kbd">Enter</span>
+          <Show when={query().length > 0}>
+            <button type="button" class="ntp-search-clear" onClick={() => setQuery('')}>
+              <X size={14} />
+            </button>
+          </Show>
         </form>
 
         <Show when={!isIncognito() && settings().newTabShowSpeedDial}>
@@ -228,9 +226,9 @@ export const NewTabApp: Component = () => {
               {(item) => {
                 const glyph = () =>
                   BRAND_GLYPHS[item.domain] ?? (item.title[0] || item.domain[0] || '•').toUpperCase();
-                const faviconUrl = () =>
-                  `https://www.google.com/s2/favicons?domain=${encodeURIComponent(item.domain)}&sz=64`;
-                const showFavicon = () => !failedFavicons()[item.id];
+                // Privacy-first: use strictly local cached favicons (zero outbound requests to google.com/s2/favicons)
+                const faviconUrl = () => item.faviconDataUrl || '';
+                const showFavicon = () => Boolean(faviconUrl()) && !failedFavicons()[item.id];
 
                 return (
                   <div
@@ -286,25 +284,27 @@ export const NewTabApp: Component = () => {
                     }}
                     title={item.url}
                   >
-                    <button
-                      type="button"
-                      class="ntp-dial-edit"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        openEditModal(item);
-                      }}
-                      title={dict().newTab.editShortcut}
-                    >
-                      <Pencil size={11} />
-                    </button>
-                    <button
-                      type="button"
-                      class="ntp-dial-del"
-                      onClick={(e) => void onRemoveShortcut(e, item.id)}
-                      title={dict().newTab.removeShortcut}
-                    >
-                      <X size={11} />
-                    </button>
+                    <div class="ntp-dial-actions">
+                      <button
+                        type="button"
+                        class="ntp-dial-act-btn"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openEditModal(item);
+                        }}
+                        title={dict().newTab.editShortcut}
+                      >
+                        <Pencil size={11} />
+                      </button>
+                      <button
+                        type="button"
+                        class="ntp-dial-act-btn"
+                        onClick={(e) => void onRemoveShortcut(e, item.id)}
+                        title={dict().newTab.removeShortcut}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
                     <div class="ntp-dial-icon">
                       <Show when={showFavicon()} fallback={glyph()}>
                         <img
@@ -319,34 +319,36 @@ export const NewTabApp: Component = () => {
                 );
               }}
             </For>
+
+            {/* Tasteful inline Add Shortcut tile inside the grid */}
+            <button
+              type="button"
+              class="ntp-dial-card ntp-dial-add"
+              onClick={openAddModal}
+              title={dict().newTab.addShortcut}
+            >
+              <div class="ntp-dial-add-icon">
+                <Plus size={15} />
+              </div>
+              <div class="ntp-dial-title">{dict().newTab.addShortcut}</div>
+            </button>
           </div>
         </Show>
       </div>
 
-      {/* Whisper-quiet bottom-left Add Shortcut trigger */}
-      <Show when={!isIncognito() && settings().newTabShowSpeedDial}>
-        <button class="ntp-add-corner" onClick={openAddModal} title={dict().newTab.addShortcut}>
-          <Plus size={12} />
-          <span>{dict().newTab.addShortcut}</span>
-        </button>
-      </Show>
-
-      {/* Whisper-quiet bottom-right Shield + Eco telemetry */}
+      {/* Whisper-quiet Editorial Footer Line (zero corner pills!) */}
       <Show when={settings().newTabShowTelemetry && snapshot()}>
         {(snap) => (
           <button
-            class="ntp-telemetry"
+            class="ntp-footer-whisper"
             onClick={() => void api.navigate('min://settings')}
             title={dict().toolbar.settings}
           >
-            <span class="ntp-dot" />
-            <span>
-              {snap().shield.totalBlocked.toLocaleString(numLocale())} {dict().newTab.adsBlocked}
-            </span>
-            <span>·</span>
-            <span>
-              {dict().newTab.ramSaved} {snap().eco.estimatedSavedMB} MB RAM
-            </span>
+            <span class="tabular">{snap().shield.totalBlocked.toLocaleString(numLocale())}</span>{' '}
+            <span>{dict().newTab.adsBlocked}</span>
+            <span class="ntp-footer-sep">·</span>
+            <span>{dict().newTab.ramSaved}</span>{' '}
+            <span class="tabular">{snap().eco.estimatedSavedMB} MB RAM</span>
           </button>
         )}
       </Show>
@@ -360,7 +362,7 @@ export const NewTabApp: Component = () => {
           }}
         >
           <form class="ntp-modal" onSubmit={onSaveShortcut}>
-            <div style={{ 'font-size': '14.5px', 'font-weight': 600 }}>
+            <div class="ntp-modal-title">
               {modalMode() === 'edit' ? dict().newTab.editShortcut : dict().newTab.addShortcut}
             </div>
             <label class="ntp-field">
@@ -387,7 +389,7 @@ export const NewTabApp: Component = () => {
               />
             </label>
             <Show when={modalError()}>
-              <div style={{ 'font-size': '11.5px', color: 'var(--status-danger)' }}>{modalError()}</div>
+              <div class="ntp-modal-err">{modalError()}</div>
             </Show>
             <div class="ntp-modal-actions">
               <button type="button" class="btn-ghost" onClick={() => setModalMode('closed')}>

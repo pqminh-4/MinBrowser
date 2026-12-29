@@ -61,30 +61,44 @@ async function applyCosmeticShield(): Promise<void> {
   }
 }
 
-async function scanGenericCosmetics(): Promise<void> {
-  if (genericHideDisabled || !document.body) return;
-  const classSet = new Set<string>();
-  const idSet = new Set<string>();
+const seenCosmeticClasses = new Set<string>();
+const seenCosmeticIds = new Set<string>();
+const pendingCosmeticClasses = new Set<string>();
+const pendingCosmeticIds = new Set<string>();
 
-  const elements = document.querySelectorAll('[id], [class]');
-  const limit = Math.min(elements.length, 1500);
-  for (let i = 0; i < limit; i++) {
-    const el = elements[i];
-    if (el.id) idSet.add(el.id);
+function collectElementClassIds(root: Element, classTarget: Set<string>, idTarget: Set<string>, limit: number): void {
+  let count = 0;
+  const inspect = (el: Element) => {
+    if (el.id && !seenCosmeticIds.has(el.id)) {
+      seenCosmeticIds.add(el.id);
+      idTarget.add(el.id);
+    }
     if (typeof el.className === 'string' && el.className) {
       for (const cls of el.className.split(/\s+/)) {
-        if (cls) classSet.add(cls);
+        if (cls && !seenCosmeticClasses.has(cls)) {
+          seenCosmeticClasses.add(cls);
+          classTarget.add(cls);
+        }
       }
     }
+    count += 1;
+  };
+  inspect(root);
+  if (count >= limit) return;
+  const descendants = root.querySelectorAll('[id], [class]');
+  const max = Math.min(descendants.length, limit - count);
+  for (let i = 0; i < max; i++) {
+    inspect(descendants[i]);
   }
+}
 
-  if (classSet.size === 0 && idSet.size === 0) return;
-
+async function flushGenericCosmetics(classes: string[], ids: string[]): Promise<void> {
+  if (genericHideDisabled || (classes.length === 0 && ids.length === 0)) return;
   try {
     const selectors = (await ipcRenderer.invoke(
       IPC.SHIELD_GET_HIDDEN_SELECTORS,
-      [...classSet].slice(0, 600),
-      [...idSet].slice(0, 300),
+      classes.slice(0, 600),
+      ids.slice(0, 300),
       cachedExceptions,
     )) as string[];
 
@@ -109,13 +123,34 @@ async function scanGenericCosmetics(): Promise<void> {
   }
 }
 
+async function scanGenericCosmetics(): Promise<void> {
+  if (genericHideDisabled || !document.body) return;
+  const classSet = new Set<string>();
+  const idSet = new Set<string>();
+  collectElementClassIds(document.body, classSet, idSet, 1500);
+  await flushGenericCosmetics([...classSet], [...idSet]);
+}
+
 function startGenericCosmeticsObserver(): void {
   if (!document.body) return;
-  const obs = new MutationObserver(() => {
-    if (genericScanTimer || document.hidden) return;
+  const obs = new MutationObserver((mutations) => {
+    if (genericHideDisabled || document.hidden) return;
+    for (const m of mutations) {
+      for (const node of m.addedNodes) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+          collectElementClassIds(node as Element, pendingCosmeticClasses, pendingCosmeticIds, 250);
+        }
+      }
+    }
+    if (pendingCosmeticClasses.size === 0 && pendingCosmeticIds.size === 0) return;
+    if (genericScanTimer) return;
     genericScanTimer = setTimeout(() => {
       genericScanTimer = null;
-      void scanGenericCosmetics();
+      const classes = [...pendingCosmeticClasses];
+      const ids = [...pendingCosmeticIds];
+      pendingCosmeticClasses.clear();
+      pendingCosmeticIds.clear();
+      void flushGenericCosmetics(classes, ids);
     }, 900);
   });
   obs.observe(document.body, { childList: true, subtree: true });
@@ -226,11 +261,13 @@ function sanitizeReaderHtml(rawHtml: string): string {
 }
 
 let readerHost: HTMLDivElement | null = null;
+let currentReaderBlocks: string[] = [];
 
 function closeReaderModeOverlay(): void {
   if (!readerHost) return;
   readerHost.remove();
   readerHost = null;
+  currentReaderBlocks = [];
   document.documentElement.style.overflow = '';
   ipcRenderer.send(IPC.READER_STATE_CHANGED, false);
 }
@@ -247,6 +284,17 @@ function toggleReaderModeOverlay(locale: Locale = 'vi'): boolean {
     ipcRenderer.send(IPC.READER_STATE_CHANGED, false);
     return false;
   }
+
+  // Extract clean text blocks from parsed article so Read Aloud can read inside closed Shadow DOM
+  const parsedDoc = new DOMParser().parseFromString(article.content, 'text/html');
+  const extractedBlocks: string[] = [];
+  if (article.title?.trim()) extractedBlocks.push(article.title.trim());
+  for (const el of parsedDoc.querySelectorAll('h1, h2, h3, p, li, blockquote')) {
+    const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+    if (t.length >= 15) extractedBlocks.push(t.slice(0, 1200));
+    if (extractedBlocks.length >= 200) break;
+  }
+  currentReaderBlocks = extractedBlocks;
 
   const words = (article.textContent || '').trim().split(/\s+/).filter(Boolean).length;
   const readMins = Math.max(1, Math.round(words / 220));
@@ -739,11 +787,37 @@ window.addEventListener('click', (e) => {
     dismissAutofillPopup();
   }
 
-  // SPA login capture: detect submit/login button clicks when a password field is filled
-  const btn = (e.target as HTMLElement | null)?.closest('button, input[type="submit"], [role="button"]');
+  // SPA login capture: strictly trigger only on genuine submit/login buttons (ignore password-eye/toggle/clear buttons)
+  const btn = (e.target as HTMLElement | null)?.closest('button, input[type="submit"], [role="button"]') as HTMLElement | null;
   if (btn) {
-    const form = btn.closest('form');
-    tryCaptureCredentials(form || document);
+    const tag = btn.tagName.toLowerCase();
+    const btnType = (btn.getAttribute('type') || '').toLowerCase();
+    const labelText = [
+      btn.textContent || '',
+      btn.getAttribute('aria-label') || '',
+      btn.getAttribute('title') || '',
+      btn.getAttribute('name') || '',
+      btn.className && typeof btn.className === 'string' ? btn.className : '',
+    ]
+      .join(' ')
+      .toLowerCase();
+
+    const isUtilityToggle =
+      /\b(show|hide|reveal|toggle|eye|visibility|clear|reset|cancel|close|back|forgot|resend)\b|hiện|ẩn|xóa|hủy|quên/.test(
+        labelText,
+      );
+    const isExplicitSubmit =
+      (tag === 'input' && btnType === 'submit') ||
+      (tag === 'button' && (btnType === 'submit' || (btnType === '' && Boolean(btn.closest('form')))));
+    const isAuthActionLabel =
+      /\b(sign\s*in|log\s*in|login|signin|submit|continue|next|register|sign\s*up|create\s*account)\b|đăng\s*nhập|đăng\s*ký|tiếp\s*tục/.test(
+        labelText,
+      );
+
+    if (!isUtilityToggle && (isExplicitSubmit || isAuthActionLabel)) {
+      const form = btn.closest('form');
+      tryCaptureCredentials(form || document);
+    }
   }
 }, true);
 
@@ -787,15 +861,17 @@ const originalTextNodes = new WeakMap<Text, string>();
 const translatedNodes: Text[] = [];
 
 function collectTranslatableTextNodes(): Text[] {
-  const out: Text[] = [];
+  const visible: Text[] = [];
+  const rest: Text[] = [];
   const root = document.body;
-  if (!root) return out;
+  if (!root) return [];
   const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'INPUT', 'SELECT', 'SVG', 'MATH']);
+  const vh = window.innerHeight || 900;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;
       if (!parent) return NodeFilter.FILTER_REJECT;
-      if (SKIP_TAGS.has(parent.tagName) || parent.closest('#min-reader-overlay, #min-tts-bar, #min-translate-popup')) {
+      if (SKIP_TAGS.has(parent.tagName) || parent.closest('#min-reader-host, #min-tts-bar, #min-translate-popup')) {
         return NodeFilter.FILTER_REJECT;
       }
       const txt = node.nodeValue?.trim() ?? '';
@@ -806,10 +882,18 @@ function collectTranslatableTextNodes(): Text[] {
     },
   });
   let cur: Node | null;
-  while ((cur = walker.nextNode()) && out.length < 260) {
-    out.push(cur as Text);
+  let total = 0;
+  while ((cur = walker.nextNode()) && total < 1500) {
+    const textNode = cur as Text;
+    const rect = textNode.parentElement?.getBoundingClientRect();
+    if (rect && rect.bottom >= 0 && rect.top <= vh * 1.5) {
+      visible.push(textNode);
+    } else {
+      rest.push(textNode);
+    }
+    total += 1;
   }
-  return out;
+  return [...visible, ...rest];
 }
 
 async function toggleFullPageTranslate(targetLang: string): Promise<void> {
@@ -943,9 +1027,12 @@ let readAloudActive = false;
 let readAloudPaused = false;
 let readAloudRate = 1.0;
 let readAloudIndex = 0;
+let readAloudLocale: Locale = 'vi';
+let readAloudGeneration = 0;
 let readAloudBlocks: Array<{ el: HTMLElement | null; text: string }> = [];
 let readAloudVoiceUri = '';
 let highlightedEl: HTMLElement | null = null;
+let voicesListenerAttached = false;
 
 function clearReadAloudHighlight(): void {
   if (highlightedEl) {
@@ -956,6 +1043,7 @@ function clearReadAloudHighlight(): void {
 }
 
 function stopReadAloud(): void {
+  readAloudGeneration += 1;
   readAloudActive = false;
   readAloudPaused = false;
   try {
@@ -969,8 +1057,12 @@ function stopReadAloud(): void {
 }
 
 function collectReadAloudBlocks(): Array<{ el: HTMLElement | null; text: string }> {
-  const readerRoot = document.getElementById('min-reader-overlay');
-  const root = readerRoot || document.querySelector('article, main, [role="main"]') || document.body;
+  // When Reader Mode is active inside closed Shadow DOM, read directly from parsed article blocks
+  if (readerHost && currentReaderBlocks.length > 0) {
+    return currentReaderBlocks.map((text) => ({ el: null, text }));
+  }
+
+  const root = document.querySelector('article, main, [role="main"]') || document.body;
   if (!root) return [];
 
   const blocks: Array<{ el: HTMLElement | null; text: string }> = [];
@@ -981,7 +1073,7 @@ function collectReadAloudBlocks(): Array<{ el: HTMLElement | null; text: string 
     if (text.length >= 20) {
       blocks.push({ el, text: text.slice(0, 1200) });
     }
-    if (blocks.length >= 120) break;
+    if (blocks.length >= 160) break;
   }
   if (blocks.length === 0) {
     const raw = (root.textContent || '').replace(/\s+/g, ' ').trim();
@@ -994,13 +1086,26 @@ function collectReadAloudBlocks(): Array<{ el: HTMLElement | null; text: string 
   return blocks;
 }
 
+function ensureVoicesChangedListener(): void {
+  if (voicesListenerAttached || !window.speechSynthesis) return;
+  voicesListenerAttached = true;
+  window.speechSynthesis.addEventListener('voiceschanged', () => {
+    if (readAloudActive) {
+      renderReadAloudBar(readAloudLocale);
+    }
+  });
+}
+
 function speakBlockAt(idx: number, locale: Locale): void {
   if (!readAloudActive || !window.speechSynthesis) return;
   if (idx < 0 || idx >= readAloudBlocks.length) {
     stopReadAloud();
     return;
   }
+  readAloudLocale = locale;
   readAloudIndex = idx;
+  readAloudPaused = false;
+  const myGen = ++readAloudGeneration;
   const block = readAloudBlocks[idx];
   window.speechSynthesis.cancel();
   clearReadAloudHighlight();
@@ -1022,16 +1127,21 @@ function speakBlockAt(idx: number, locale: Locale): void {
   if (chosen) utter.voice = chosen;
 
   utter.onend = () => {
+    if (myGen !== readAloudGeneration) return;
     if (readAloudActive && !readAloudPaused) {
       speakBlockAt(readAloudIndex + 1, locale);
     }
   };
-  utter.onerror = () => {
+  utter.onerror = (ev) => {
+    if (myGen !== readAloudGeneration) return;
+    const errCode = (ev as SpeechSynthesisErrorEvent | undefined)?.error;
+    if (errCode === 'interrupted' || errCode === 'canceled') return;
     if (readAloudActive && !readAloudPaused) {
       speakBlockAt(readAloudIndex + 1, locale);
     }
   };
 
+  ensureVoicesChangedListener();
   window.speechSynthesis.speak(utter);
   renderReadAloudBar(locale);
 }

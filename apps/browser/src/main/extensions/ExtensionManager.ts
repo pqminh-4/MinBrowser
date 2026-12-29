@@ -205,6 +205,22 @@ export class ExtensionManager {
     }
   }
 
+  public detachSession(ses: Session): void {
+    if (!this.attachedSessions.has(ses)) return;
+    this.attachedSessions.delete(ses);
+    for (const perSession of this.loadedIds.values()) {
+      const electronId = perSession.get(ses);
+      if (electronId) {
+        try {
+          ses.extensions.removeExtension(electronId);
+        } catch {
+          // Ignore if session already disposed
+        }
+        perSession.delete(ses);
+      }
+    }
+  }
+
   private async loadIntoSession(rec: ExtensionRecord, ses: Session): Promise<void> {
     if (!existsSync(join(rec.path, 'manifest.json'))) return;
     try {

@@ -1,4 +1,5 @@
 import {
+  buildLinkToHighlightUrl,
   buildSearchUrl,
   getDict,
   GROUP_COLOR_SWATCHES,
@@ -77,9 +78,10 @@ export interface WebContextCallbacks {
 }
 
 export function buildTextFragmentUrl(pageUrl: string, selectionText: string): string {
-  const clean = selectionText.trim().replace(/\s+/g, ' ').slice(0, 140);
-  const base = pageUrl.split('#')[0];
-  return `${base}#:~:text=${encodeURIComponent(clean)}`;
+  return (
+    buildLinkToHighlightUrl(pageUrl, selectionText) ??
+    `${pageUrl.split('#')[0]}#:~:text=${encodeURIComponent(selectionText.trim().replace(/\s+/g, ' ').slice(0, 140))}`
+  );
 }
 
 export function buildWebPageContextMenu(params: WebContextParams, cb: WebContextCallbacks): BuiltMenu {

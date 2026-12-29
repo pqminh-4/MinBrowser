@@ -1,8 +1,9 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   DEFAULT_SETTINGS,
   DEFAULT_WEB_PANELS,
+  normalizeVietnameseSearchText,
   type BookmarkEntry,
   type BrowserSettings,
   type CollectionItemRecord,
@@ -46,9 +47,9 @@ interface SqliteDatabase {
 }
 
 const DEFAULT_WORKSPACES: Workspace[] = [
-  { id: 'ws-work', name: 'Công việc', icon: 'briefcase', accentColor: '#7DA6B8', partition: 'persist:ws-work', sortOrder: 0 },
-  { id: 'ws-personal', name: 'Cá nhân', icon: 'user', accentColor: '#9AA899', partition: 'persist:ws-personal', sortOrder: 1 },
-  { id: 'ws-creative', name: 'Sáng tạo', icon: 'sparkles', accentColor: '#B89E82', partition: 'persist:ws-creative', sortOrder: 2 },
+  { id: 'ws-work', name: 'Công việc', icon: 'briefcase', accentColor: '#5B9CF6', partition: 'persist:ws-work', sortOrder: 0 },
+  { id: 'ws-personal', name: 'Cá nhân', icon: 'user', accentColor: '#34C79A', partition: 'persist:ws-personal', sortOrder: 1 },
+  { id: 'ws-creative', name: 'Sáng tạo', icon: 'sparkles', accentColor: '#E8925A', partition: 'persist:ws-creative', sortOrder: 2 },
 ];
 
 const DEFAULT_SPEED_DIAL: SpeedDialItem[] = [
@@ -104,13 +105,39 @@ export class MinDatabase {
   private readonly dbPath: string;
   private sqlite: SqliteDatabase;
   private closed = false;
+  public recoveredFromCorruption = false;
   public readonly backend = 'sqlite-wal' as const;
 
   constructor(dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
     this.dbPath = join(dataDir, 'minbrowser.db');
-    this.sqlite = openNodeSqlite(this.dbPath);
-    this.initSchema();
+    let opened: SqliteDatabase | null = null;
+    try {
+      opened = openNodeSqlite(this.dbPath);
+      this.sqlite = opened;
+      this.initSchema();
+    } catch (err) {
+      console.error('[MinDatabase] Failed to open or initialize DB, quarantining corrupt file:', err);
+      try {
+        opened?.close();
+      } catch {
+        // Ignore close errors
+      }
+      const ts = Date.now();
+      for (const suffix of ['', '-wal', '-shm']) {
+        const src = `${this.dbPath}${suffix}`;
+        if (existsSync(src)) {
+          try {
+            renameSync(src, `${this.dbPath}.corrupt.${ts}${suffix}`);
+          } catch {
+            // Ignore locked sidecar files
+          }
+        }
+      }
+      this.recoveredFromCorruption = true;
+      this.sqlite = openNodeSqlite(this.dbPath);
+      this.initSchema();
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -368,6 +395,12 @@ export class MinDatabase {
         favicon TEXT,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS domain_favicons (
+        domain TEXT PRIMARY KEY,
+        data_url TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
 
     // Forward-compatible column migrations for existing databases
@@ -376,6 +409,67 @@ export class MinDatabase {
     this.ensureColumn('extensions', 'manifest_version', 'INTEGER NOT NULL DEFAULT 3');
     this.ensureColumn('extensions', 'permissions_json', "TEXT NOT NULL DEFAULT '[]'");
     this.ensureColumn('extensions', 'host_permissions_json', "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn('bookmarks', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('speed_dial', 'updated_at', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('history', 'search_norm', "TEXT NOT NULL DEFAULT ''");
+
+    // Backfill updated_at for legacy bookmarks & speed_dial rows
+    db.exec('UPDATE bookmarks SET updated_at = created_at WHERE updated_at = 0;');
+    const nowTs = Date.now();
+    db.prepare('UPDATE speed_dial SET updated_at = ? WHERE updated_at = 0').run(nowTs);
+
+    // One-time Vietnamese diacritics + đ→d FTS5 migration
+    if (this.getMeta('fts_vn_norm_v1') !== '1') {
+      const legacyHist = db.prepare('SELECT id, url, title FROM history').all();
+      if (legacyHist.length > 0) {
+        const upd = db.prepare('UPDATE history SET search_norm = ? WHERE id = ?');
+        db.exec('BEGIN TRANSACTION');
+        try {
+          for (const row of legacyHist) {
+            const norm = normalizeVietnameseSearchText(`${String(row.title)} ${String(row.url)}`);
+            upd.run(norm, Number(row.id));
+          }
+          db.exec('COMMIT');
+        } catch (err) {
+          db.exec('ROLLBACK');
+          throw err;
+        }
+      }
+      db.exec(`
+        DROP TRIGGER IF EXISTS history_ai;
+        DROP TRIGGER IF EXISTS history_ad;
+        DROP TRIGGER IF EXISTS history_au;
+        DROP TABLE IF EXISTS history_fts;
+
+        CREATE VIRTUAL TABLE history_fts USING fts5(
+          url,
+          title,
+          search_norm,
+          content='history',
+          content_rowid='id'
+        );
+
+        CREATE TRIGGER history_ai AFTER INSERT ON history BEGIN
+          INSERT INTO history_fts(rowid, url, title, search_norm)
+          VALUES (new.id, new.url, new.title, new.search_norm);
+        END;
+
+        CREATE TRIGGER history_ad AFTER DELETE ON history BEGIN
+          INSERT INTO history_fts(history_fts, rowid, url, title, search_norm)
+          VALUES ('delete', old.id, old.url, old.title, old.search_norm);
+        END;
+
+        CREATE TRIGGER history_au AFTER UPDATE ON history BEGIN
+          INSERT INTO history_fts(history_fts, rowid, url, title, search_norm)
+          VALUES ('delete', old.id, old.url, old.title, old.search_norm);
+          INSERT INTO history_fts(rowid, url, title, search_norm)
+          VALUES (new.id, new.url, new.title, new.search_norm);
+        END;
+
+        INSERT INTO history_fts(history_fts) VALUES('rebuild');
+      `);
+      this.setMeta('fts_vn_norm_v1', '1');
+    }
 
     const wsCount = Number(db.prepare('SELECT COUNT(*) as c FROM workspaces').get()?.c ?? 0);
     if (wsCount === 0) {
@@ -429,17 +523,20 @@ export class MinDatabase {
   }
 
   public getMeta(key: string): string | null {
+    if (this.closed) return null;
     const row = this.sqlite.prepare('SELECT value FROM meta WHERE key = ?').get(key);
     return row ? String(row.value) : null;
   }
 
   public setMeta(key: string, value: string): void {
+    if (this.closed) return;
     this.sqlite
       .prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(key, value);
   }
 
   public deleteMeta(key: string): void {
+    if (this.closed) return;
     this.sqlite.prepare('DELETE FROM meta WHERE key = ?').run(key);
   }
 
@@ -556,10 +653,34 @@ export class MinDatabase {
     this.sqlite.prepare('DELETE FROM web_panels WHERE id = ?').run(id);
   }
 
+  // ---------------- Domain Favicon Local Cache ----------------
+  public getDomainFavicon(domain: string): string | null {
+    if (this.closed || !domain) return null;
+    const row = this.sqlite
+      .prepare('SELECT data_url FROM domain_favicons WHERE domain = ?')
+      .get(domain.toLowerCase());
+    return row ? String(row.data_url) : null;
+  }
+
+  public setDomainFavicon(domain: string, dataUrl: string): void {
+    if (this.closed || !domain || !dataUrl.startsWith('data:image/')) return;
+    this.sqlite
+      .prepare(
+        `INSERT INTO domain_favicons (domain, data_url, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(domain) DO UPDATE SET data_url = excluded.data_url, updated_at = excluded.updated_at`,
+      )
+      .run(domain.toLowerCase(), dataUrl, Date.now());
+  }
+
   // ---------------- Speed Dial ----------------
   public getSpeedDial(): SpeedDialItem[] {
     const rows = this.sqlite
-      .prepare('SELECT id, title, url, domain, sort_order FROM speed_dial ORDER BY sort_order ASC')
+      .prepare(
+        `SELECT s.id, s.title, s.url, s.domain, s.sort_order, s.updated_at, f.data_url AS favicon_data_url
+         FROM speed_dial s
+         LEFT JOIN domain_favicons f ON lower(f.domain) = lower(s.domain)
+         ORDER BY s.sort_order ASC`,
+      )
       .all();
     return rows.map((r) => ({
       id: String(r.id),
@@ -567,22 +688,27 @@ export class MinDatabase {
       url: String(r.url),
       domain: String(r.domain),
       sortOrder: Number(r.sort_order),
+      updatedAt: Number(r.updated_at || 0),
+      faviconDataUrl: r.favicon_data_url ? String(r.favicon_data_url) : null,
     }));
   }
 
   public addSpeedDial(item: SpeedDialItem): void {
+    const updatedAt = item.updatedAt && item.updatedAt > 0 ? item.updatedAt : Date.now();
     // Prevent duplicate URL cards when syncing across devices
     const existingByUrl = this.sqlite
       .prepare('SELECT id FROM speed_dial WHERE url = ?')
       .get(item.url);
     if (existingByUrl && String(existingByUrl.id) !== item.id) {
       this.sqlite
-        .prepare('UPDATE speed_dial SET title = ?, domain = ?, sort_order = ? WHERE id = ?')
-        .run(item.title, item.domain, item.sortOrder, String(existingByUrl.id));
+        .prepare('UPDATE speed_dial SET title = ?, domain = ?, sort_order = ?, updated_at = ? WHERE id = ?')
+        .run(item.title, item.domain, item.sortOrder, updatedAt, String(existingByUrl.id));
     } else {
       this.sqlite
-        .prepare('INSERT OR REPLACE INTO speed_dial (id, title, url, domain, sort_order) VALUES (?, ?, ?, ?, ?)')
-        .run(item.id, item.title, item.url, item.domain, item.sortOrder);
+        .prepare(
+          'INSERT OR REPLACE INTO speed_dial (id, title, url, domain, sort_order, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(item.id, item.title, item.url, item.domain, item.sortOrder, updatedAt);
     }
     this.clearSyncTombstone('speed_dial', item.url);
   }
@@ -605,8 +731,8 @@ export class MinDatabase {
       this.recordSyncTombstone('speed_dial', String(prev.url));
     }
     this.sqlite
-      .prepare('UPDATE speed_dial SET title = ?, url = ?, domain = ? WHERE id = ?')
-      .run(title, url, domain, id);
+      .prepare('UPDATE speed_dial SET title = ?, url = ?, domain = ?, updated_at = ? WHERE id = ?')
+      .run(title, url, domain, Date.now(), id);
     this.clearSyncTombstone('speed_dial', url);
   }
 
@@ -625,31 +751,37 @@ export class MinDatabase {
 
   // ---------------- History (FTS5) ----------------
   public recordVisit(url: string, title: string, favicon: string | null, visitedAt = Date.now(), visitCount = 1): void {
+    if (this.closed) return;
     if (!url || url.startsWith('min://') || url.startsWith('about:') || url.startsWith('chrome-error://') || url.startsWith('data:')) {
       return;
     }
     const safeTitle = title?.trim() || url;
+    const norm = normalizeVietnameseSearchText(`${safeTitle} ${url}`);
 
     this.sqlite
       .prepare(
-        `INSERT INTO history (url, title, favicon, visit_count, last_visited_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO history (url, title, favicon, visit_count, last_visited_at, search_norm)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(url) DO UPDATE SET
            title = excluded.title,
+           search_norm = excluded.search_norm,
            favicon = COALESCE(excluded.favicon, history.favicon),
            visit_count = history.visit_count + excluded.visit_count,
            last_visited_at = MAX(history.last_visited_at, excluded.last_visited_at)`,
       )
-      .run(url, safeTitle, favicon, visitCount, visitedAt);
+      .run(url, safeTitle, favicon, visitCount, visitedAt, norm);
   }
 
   /**
    * Updates title and/or favicon for an existing history URL without incrementing `visit_count`.
    */
   public updateHistoryMetadata(url: string, title?: string, favicon?: string | null): void {
+    if (this.closed) return;
     if (!url || url.startsWith('min://') || url.startsWith('about:') || url.startsWith('data:')) return;
     if (title && title.trim()) {
-      this.sqlite.prepare('UPDATE history SET title = ? WHERE url = ?').run(title.trim(), url);
+      const cleanTitle = title.trim();
+      const norm = normalizeVietnameseSearchText(`${cleanTitle} ${url}`);
+      this.sqlite.prepare('UPDATE history SET title = ?, search_norm = ? WHERE url = ?').run(cleanTitle, norm, url);
     }
     if (favicon) {
       this.sqlite.prepare('UPDATE history SET favicon = ? WHERE url = ?').run(favicon, url);
@@ -660,17 +792,25 @@ export class MinDatabase {
     if (items.length === 0) return 0;
     let count = 0;
     const stmt = this.sqlite.prepare(
-      `INSERT INTO history (url, title, favicon, visit_count, last_visited_at)
-       VALUES (?, ?, NULL, ?, ?)
+      `INSERT INTO history (url, title, favicon, visit_count, last_visited_at, search_norm)
+       VALUES (?, ?, NULL, ?, ?, ?)
        ON CONFLICT(url) DO UPDATE SET
          visit_count = MAX(history.visit_count, excluded.visit_count),
-         last_visited_at = MAX(history.last_visited_at, excluded.last_visited_at)`,
+         last_visited_at = MAX(history.last_visited_at, excluded.last_visited_at),
+         search_norm = CASE WHEN length(history.search_norm) = 0 THEN excluded.search_norm ELSE history.search_norm END`,
     );
     this.sqlite.exec('BEGIN TRANSACTION');
     try {
       for (const it of items) {
         if (!it.url.startsWith('http://') && !it.url.startsWith('https://')) continue;
-        stmt.run(it.url, it.title || it.url, Math.max(1, it.visitCount), it.lastVisitedAt || Date.now());
+        const safeTitle = it.title || it.url;
+        stmt.run(
+          it.url,
+          safeTitle,
+          Math.max(1, it.visitCount),
+          it.lastVisitedAt || Date.now(),
+          normalizeVietnameseSearchText(`${safeTitle} ${it.url}`),
+        );
         count += 1;
       }
       this.sqlite.exec('COMMIT');
@@ -692,38 +832,42 @@ export class MinDatabase {
       return rows.map(mapHistoryRow);
     }
 
-    const ftsQuery = trimmed
+    const normQuery = normalizeVietnameseSearchText(trimmed);
+    const ftsQuery = normQuery
       .split(/\s+/)
       .filter(Boolean)
       .map((tok) => `"${tok.replace(/"/g, '')}"*`)
       .join(' ');
 
-    try {
-      const rows = this.sqlite
-        .prepare(
-          `SELECT h.id, h.url, h.title, h.favicon, h.visit_count, h.last_visited_at
-           FROM history_fts f
-           JOIN history h ON h.id = f.rowid
-           WHERE history_fts MATCH ?
-           ORDER BY (h.visit_count * 1.5 + (h.last_visited_at / 86400000.0)) DESC
-           LIMIT ? OFFSET ?`,
-        )
-        .all(ftsQuery, limit, offset);
-      if (rows.length > 0) return rows.map(mapHistoryRow);
-    } catch {
-      // Fall through to LIKE
+    if (ftsQuery) {
+      try {
+        const rows = this.sqlite
+          .prepare(
+            `SELECT h.id, h.url, h.title, h.favicon, h.visit_count, h.last_visited_at
+             FROM history_fts f
+             JOIN history h ON h.id = f.rowid
+             WHERE history_fts MATCH ?
+             ORDER BY (h.visit_count * 1.5 + (h.last_visited_at / 86400000.0)) DESC
+             LIMIT ? OFFSET ?`,
+          )
+          .all(ftsQuery, limit, offset);
+        if (rows.length > 0) return rows.map(mapHistoryRow);
+      } catch {
+        // Fall through to LIKE
+      }
     }
 
     const like = `%${trimmed}%`;
+    const normLike = `%${normQuery}%`;
     const rows = this.sqlite
       .prepare(
         `SELECT id, url, title, favicon, visit_count, last_visited_at
          FROM history
-         WHERE url LIKE ? OR title LIKE ?
+         WHERE url LIKE ? OR title LIKE ? OR search_norm LIKE ?
          ORDER BY visit_count DESC, last_visited_at DESC
          LIMIT ? OFFSET ?`,
       )
-      .all(like, like, limit, offset);
+      .all(like, like, normLike, limit, offset);
     return rows.map(mapHistoryRow);
   }
 
@@ -746,7 +890,7 @@ export class MinDatabase {
   // ---------------- Bookmarks ----------------
   public getBookmarks(): BookmarkEntry[] {
     const rows = this.sqlite
-      .prepare('SELECT id, title, url, folder, favicon, created_at FROM bookmarks ORDER BY created_at DESC')
+      .prepare('SELECT id, title, url, folder, favicon, created_at, updated_at FROM bookmarks ORDER BY created_at DESC')
       .all();
     return rows.map((r) => ({
       id: String(r.id),
@@ -755,6 +899,7 @@ export class MinDatabase {
       folder: String(r.folder) || 'Bookmarks',
       favicon: r.favicon ? String(r.favicon) : null,
       createdAt: Number(r.created_at),
+      updatedAt: Number(r.updated_at || r.created_at),
     }));
   }
 
@@ -763,30 +908,42 @@ export class MinDatabase {
     return Boolean(this.sqlite.prepare('SELECT 1 FROM bookmarks WHERE url = ?').get(url));
   }
 
-  public createBookmark(entry: { title: string; url: string; folder?: string; favicon?: string | null; createdAt?: number }): {
+  public createBookmark(entry: {
+    title: string;
+    url: string;
+    folder?: string;
+    favicon?: string | null;
+    createdAt?: number;
+    updatedAt?: number;
+  }): {
     entry: BookmarkEntry;
     existed: boolean;
   } {
     const cleanUrl = entry.url.trim();
     const existed = this.isBookmarked(cleanUrl);
+    const now = Date.now();
+    const createdAt = entry.createdAt ?? now;
+    const updatedAt = entry.updatedAt ?? Math.max(createdAt, now);
     const item: BookmarkEntry = {
-      id: `bm-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: `bm-${now}-${Math.random().toString(36).slice(2, 6)}`,
       title: entry.title.trim() || cleanUrl,
       url: cleanUrl,
       folder: entry.folder?.trim() || 'Bookmarks',
       favicon: entry.favicon ?? null,
-      createdAt: entry.createdAt ?? Date.now(),
+      createdAt,
+      updatedAt,
     };
     this.sqlite
       .prepare(
-        `INSERT INTO bookmarks (id, title, url, folder, favicon, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)
+        `INSERT INTO bookmarks (id, title, url, folder, favicon, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(url) DO UPDATE SET
            title = excluded.title,
            folder = excluded.folder,
-           favicon = COALESCE(excluded.favicon, bookmarks.favicon)`,
+           favicon = COALESCE(excluded.favicon, bookmarks.favicon),
+           updated_at = MAX(bookmarks.updated_at, excluded.updated_at)`,
       )
-      .run(item.id, item.title, item.url, item.folder, item.favicon, item.createdAt);
+      .run(item.id, item.title, item.url, item.folder, item.favicon, item.createdAt, item.updatedAt);
     this.clearSyncTombstone('bookmark', cleanUrl);
     return { entry: item, existed };
   }
@@ -804,6 +961,7 @@ export class MinDatabase {
     const nextUrl = patch.url?.trim() || prevUrl;
     const nextTitle = patch.title?.trim() || String(row.title);
     const nextFolder = patch.folder?.trim() || 'Bookmarks';
+    const updatedAt = Date.now();
 
     if (nextUrl !== prevUrl) {
       // Remove any existing duplicate row on target URL before updating
@@ -812,8 +970,8 @@ export class MinDatabase {
     }
 
     this.sqlite
-      .prepare('UPDATE bookmarks SET title = ?, url = ?, folder = ? WHERE id = ?')
-      .run(nextTitle, nextUrl, nextFolder, id);
+      .prepare('UPDATE bookmarks SET title = ?, url = ?, folder = ?, updated_at = ? WHERE id = ?')
+      .run(nextTitle, nextUrl, nextFolder, updatedAt, id);
     this.clearSyncTombstone('bookmark', nextUrl);
 
     return {
@@ -823,13 +981,14 @@ export class MinDatabase {
       folder: nextFolder,
       favicon: row.favicon ? String(row.favicon) : null,
       createdAt: Number(row.created_at),
+      updatedAt,
     };
   }
 
   public renameBookmarkFolder(oldName: string, newName: string): void {
     const cleanNew = newName.trim();
     if (!cleanNew || oldName === cleanNew) return;
-    this.sqlite.prepare('UPDATE bookmarks SET folder = ? WHERE folder = ?').run(cleanNew, oldName);
+    this.sqlite.prepare('UPDATE bookmarks SET folder = ?, updated_at = ? WHERE folder = ?').run(cleanNew, Date.now(), oldName);
   }
 
   public deleteBookmark(id: string, recordTombstone = true): void {
@@ -1741,7 +1900,20 @@ export class MinDatabase {
   }
 
   // ---------------- Shield & Session ----------------
+  public listAllShieldOverrides(): Array<{ domain: string; enabled: boolean }> {
+    if (this.closed) return [];
+    const rows = this.sqlite.prepare('SELECT domain, enabled FROM shield_overrides').all();
+    return rows.map((r) => ({ domain: String(r.domain), enabled: Number(r.enabled) === 1 }));
+  }
+
+  public listAllScriptBlockedSites(): string[] {
+    if (this.closed) return [];
+    const rows = this.sqlite.prepare('SELECT domain FROM site_block_scripts WHERE enabled = 1').all();
+    return rows.map((r) => String(r.domain));
+  }
+
   public getShieldSiteOverride(domain: string): boolean | null {
+    if (this.closed) return null;
     const row = this.sqlite.prepare('SELECT enabled FROM shield_overrides WHERE domain = ?').get(domain);
     return row ? Number(row.enabled) === 1 : null;
   }

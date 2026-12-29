@@ -273,6 +273,44 @@ describe('MinDatabase (SQLite WAL + FTS5 + Phase 2 tables)', () => {
     db.removeInstalledApp(pwa.id);
     expect(db.listInstalledApps().length).toBe(0);
 
+    // Legacy settings forward-compatibility for new toolbar/rail defaults
+    db.setMeta('settings', JSON.stringify({ themePreset: 'warm-editorial', colorMode: 'light' }));
+    const mergedSettings = db.getSettings();
+    expect(mergedSettings.themePreset).toBe('warm-editorial');
+    expect(mergedSettings.colorMode).toBe('light');
+    expect(mergedSettings.pinnedToolbarActions).toEqual(['split-view']);
+    expect(mergedSettings.showWebPanelRail).toBe(false);
+
+    // P1-17 Vietnamese diacritic-insensitive FTS5 history search
+    db.recordVisit('https://thoitiet.vn/ha-noi', 'Dự báo thời tiết Hà Nội hôm nay', null);
+    expect(db.queryHistory('ha noi').some((h) => h.url === 'https://thoitiet.vn/ha-noi')).toBe(true);
+    expect(db.queryHistory('du bao thoi tiet').some((h) => h.url === 'https://thoitiet.vn/ha-noi')).toBe(true);
+
+    // P1-07 Local domain favicon cache joined onto Speed Dial
+    db.setDomainFavicon('github.com', 'data:image/png;base64,iVBORw0KGgo=');
+    const ghDial = db.getSpeedDial().find((s) => s.domain === 'github.com');
+    expect(ghDial?.faviconDataUrl).toBe('data:image/png;base64,iVBORw0KGgo=');
+
+    db.close();
+
+    // P0-01 Safe no-op/guard after db.close() without throwing ERR_SQLITE_ERROR
+    expect(() => db.getMeta('settings')).not.toThrow();
+    expect(db.getMeta('settings')).toBeNull();
+    expect(() => db.setMeta('after_close', 'ignored')).not.toThrow();
+  });
+
+  it('quarantines a corrupt SQLite database file and recovers cleanly on startup (P1-21)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'minbrowser-db-corrupt-'));
+    dirs.push(dir);
+    const { writeFileSync, readdirSync } = require('node:fs') as typeof import('node:fs');
+    writeFileSync(join(dir, 'minbrowser.db'), 'NOT A VALID SQLITE DATABASE HEADER!!!');
+
+    const db = new MinDatabase(dir);
+    expect(db.recoveredFromCorruption).toBe(true);
+    expect(db.getWorkspaces().length).toBe(3);
+    const files = readdirSync(dir);
+    expect(files.some((f) => f.startsWith('minbrowser.db.corrupt.'))).toBe(true);
+
     db.close();
   });
 });

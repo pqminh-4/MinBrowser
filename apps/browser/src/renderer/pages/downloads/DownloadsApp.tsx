@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-solid';
 import { extractHostname, type DownloadItemRecord } from '@minbrowser/shared';
-import { useToast } from '../shared/InternalComponents';
+import { EmptyState, SearchField, SegmentedControl, useToast } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 function formatBytes(bytes: number): string {
@@ -48,7 +48,6 @@ export const DownloadsApp: Component = () => {
     }
   };
 
-  // Only re-fetch full 100-item download list when snapshot download summary actually changes
   const { api, dict, numLocale } = useInternalPage(
     (d) => d.downloads.title,
     (snap) => {
@@ -60,9 +59,7 @@ export const DownloadsApp: Component = () => {
     },
   );
 
-  onMount(() => {
-    void refreshFullList();
-  });
+  onMount(() => void refreshFullList());
 
   const filtered = createMemo(() => {
     const q = query().trim().toLowerCase();
@@ -106,22 +103,22 @@ export const DownloadsApp: Component = () => {
   return (
     <div class="page-shell">
       <div class="page-container">
-        <div class="page-header" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-end', gap: '12px', 'flex-wrap': 'wrap' }}>
+        <div class="page-header">
           <div>
             <h1>{dict().downloads.title}</h1>
             <p>{dict().downloads.subtitle}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px' }}>
+          <div class="page-header-actions">
             <button class="chip-btn" onClick={() => void api.openDownloadsFolder()}>
               <FolderOpen size={13} />
               <span>{dict().downloads.openDownloadsFolder}</span>
             </button>
             <button
-              class="action-btn"
+              class="chip-btn"
               onClick={() => void api.clearCompletedDownloads().then(refreshFullList)}
               disabled={store.items.length === 0}
             >
-              <Trash2 size={14} />
+              <Trash2 size={13} />
               <span>{dict().downloads.clearCompleted}</span>
             </button>
           </div>
@@ -136,39 +133,30 @@ export const DownloadsApp: Component = () => {
           </div>
         </Show>
 
-        <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
-          <For each={['all', 'active', 'completed', 'failed'] as const}>
-            {(f) => (
-              <button class="chip-btn" classList={{ active: filter() === f }} onClick={() => setFilter(f)}>
-                {f === 'all'
-                  ? dict().downloads.filterAll
-                  : f === 'active'
-                    ? dict().downloads.filterActive
-                    : f === 'completed'
-                      ? dict().downloads.filterCompleted
-                      : dict().downloads.filterFailed}
-              </button>
-            )}
-          </For>
+        <div class="page-toolbar">
+          <SegmentedControl<'all' | 'active' | 'completed' | 'failed'>
+            value={filter()}
+            options={[
+              { value: 'all', label: dict().downloads.filterAll },
+              { value: 'active', label: dict().downloads.filterActive },
+              { value: 'completed', label: dict().downloads.filterCompleted },
+              { value: 'failed', label: dict().downloads.filterFailed },
+            ]}
+            onChange={setFilter}
+          />
+          <SearchField
+            width="250px"
+            placeholder={dict().downloads.searchPlaceholder}
+            value={query()}
+            onInput={setQuery}
+          />
         </div>
 
-        <input
-          class="history-search"
-          type="text"
-          placeholder={dict().downloads.searchPlaceholder}
-          value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
-        />
-
-        <div style={{ display: 'flex', 'flex-direction': 'column', gap: '10px' }}>
-          <Show
-            when={filtered().length > 0}
-            fallback={
-              <div style={{ padding: '44px 0', 'text-align': 'center', color: 'var(--text-muted)' }}>
-                {dict().downloads.empty}
-              </div>
-            }
-          >
+        <Show
+          when={filtered().length > 0}
+          fallback={<EmptyState icon={<Download size={18} />} message={dict().downloads.empty} />}
+        >
+          <div class="hairline-group">
             <For each={filtered()}>
               {(dl) => {
                 const isIndeterminate = () =>
@@ -180,21 +168,17 @@ export const DownloadsApp: Component = () => {
                 const fileMissing = () => dl.state === 'completed' && dl.fileExists === false;
 
                 return (
-                  <div class="card-section" style={{ padding: '14px 16px', gap: '10px' }}>
+                  <div class="list-row" style={{ 'flex-direction': 'column', 'align-items': 'stretch', gap: '6px' }}>
                     <div style={{ display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '12px' }}>
-                      <div style={{ display: 'flex', 'align-items': 'center', gap: '10px', 'min-width': 0 }}>
-                        <Download size={16} color="var(--accent)" style={{ 'flex-shrink': 0 }} />
-                        <div style={{ 'min-width': 0 }}>
+                      <div style={{ display: 'flex', 'align-items': 'center', gap: '11px', 'min-width': 0 }}>
+                        <div class="list-icon-box">
+                          <Download size={15} color="var(--accent)" />
+                        </div>
+                        <div class="list-row-body">
                           <div style={{ display: 'flex', 'align-items': 'center', gap: '8px' }}>
                             <span
-                              class="selectable"
-                              style={{
-                                'font-weight': 500,
-                                overflow: 'hidden',
-                                'text-overflow': 'ellipsis',
-                                'white-space': 'nowrap',
-                                'text-decoration': fileMissing() ? 'line-through' : 'none',
-                              }}
+                              class="list-row-title selectable"
+                              style={{ 'text-decoration': fileMissing() ? 'line-through' : 'none' }}
                             >
                               {dl.filename}
                             </span>
@@ -202,7 +186,7 @@ export const DownloadsApp: Component = () => {
                               <span class="badge-pill danger">{dict().downloads.fileMissing}</span>
                             </Show>
                           </div>
-                          <div class="tabular" style={{ 'font-size': '11.5px', color: 'var(--text-muted)', 'margin-top': '2px' }}>
+                          <div class="list-row-meta tabular">
                             {stateLabel(dl.state)} · {extractHostname(dl.url)} · {formatBytes(dl.receivedBytes)}
                             {dl.totalBytes > 0 ? ` / ${formatBytes(dl.totalBytes)} (${pct()}%)` : ''}
                             {dl.state === 'progressing' && dl.speedBytesPerSec > 0
@@ -215,7 +199,7 @@ export const DownloadsApp: Component = () => {
                         </div>
                       </div>
 
-                      <div style={{ display: 'flex', 'align-items': 'center', gap: '6px', 'flex-shrink': 0 }}>
+                      <div class="list-row-actions">
                         <Show when={dl.state === 'progressing'}>
                           <button class="ghost-icon-btn" onClick={() => void api.pauseDownload(dl.id)} title={dict().downloads.pause}>
                             <Pause size={14} />
@@ -232,11 +216,7 @@ export const DownloadsApp: Component = () => {
                           </button>
                         </Show>
                         <Show when={dl.state === 'cancelled' || dl.state === 'interrupted'}>
-                          <button
-                            class="chip-btn"
-                            onClick={() => void api.retryDownload(dl.id)}
-                            title={dict().downloads.retry}
-                          >
+                          <button class="chip-btn" onClick={() => void api.retryDownload(dl.id)} title={dict().downloads.retry}>
                             <RotateCw size={12} />
                             <span>{dict().downloads.retry}</span>
                           </button>
@@ -273,8 +253,8 @@ export const DownloadsApp: Component = () => {
                 );
               }}
             </For>
-          </Show>
-        </div>
+          </div>
+        </Show>
       </div>
     </div>
   );

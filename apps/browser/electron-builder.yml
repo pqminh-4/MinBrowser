@@ -1,6 +1,6 @@
-appId: com.minbrowser.desktop
+appId: com.minstudio.minbrowser
 productName: MinBrowser
-copyright: Copyright © 2026 MinBrowser
+copyright: Copyright © 2026 MinStudio
 asar: true
 electronLanguages:
   - en-US
@@ -18,8 +18,11 @@ extraResources:
     filter:
       - index.js
       - '*.node'
+  - from: build/icon.ico
+    to: icon.ico
 win:
   icon: build/icon.ico
+  legalTrademarks: MinStudio
   target:
     - target: nsis
       arch:
@@ -33,6 +36,11 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  shortcutName: MinBrowser
+  include: build/installer.nsh
+msi:
+  oneClick: false
+  perMachine: false
   shortcutName: MinBrowser
 portable:
   artifactName: MinBrowser-${version}-Portable.exe

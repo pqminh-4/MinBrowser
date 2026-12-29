@@ -91,19 +91,36 @@ export function buildAntiFingerprintScript(options: {
 
           const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
           HTMLCanvasElement.prototype.toDataURL = function(...args) {
+            let ctx = null;
+            let origPx = null;
+            let x = 0;
+            let y = 0;
             try {
-              const ctx = this.getContext && this.getContext('2d');
+              ctx = this.getContext && this.getContext('2d');
               if (ctx && this.width > 8 && this.height > 8 && this.width <= 1024 && this.height <= 1024) {
-                const x = SEED % Math.max(1, this.width - 1);
-                const y = (SEED >>> 8) % Math.max(1, this.height - 1);
-                const px = origGetImageData.call(ctx, x, y, 1, 1);
-                if (px.data[3] > 0) {
-                  px.data[0] = Math.max(0, Math.min(255, px.data[0] + (SEED & 1 ? 1 : -1)));
-                  ctx.putImageData(px, x, y);
+                x = SEED % Math.max(1, this.width - 1);
+                y = (SEED >>> 8) % Math.max(1, this.height - 1);
+                origPx = origGetImageData.call(ctx, x, y, 1, 1);
+                if (origPx.data[3] > 0) {
+                  const noisy = new ImageData(new Uint8ClampedArray(origPx.data), 1, 1);
+                  noisy.data[0] = Math.max(0, Math.min(255, noisy.data[0] + (SEED & 1 ? 1 : -1)));
+                  ctx.putImageData(noisy, x, y);
+                } else {
+                  origPx = null;
                 }
               }
-            } catch (_) {}
-            return origToDataURL.apply(this, args);
+            } catch (_) {
+              origPx = null;
+            }
+            try {
+              return origToDataURL.apply(this, args);
+            } finally {
+              if (ctx && origPx) {
+                try {
+                  ctx.putImageData(origPx, x, y);
+                } catch (_) {}
+              }
+            }
           };
         } catch (_) {}
 

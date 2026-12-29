@@ -20,20 +20,18 @@ export function useInternalPage(
   const dict = createMemo(() => getDict(settings().locale));
   const numLocale = createMemo(() => (settings().locale === 'vi' ? 'vi-VN' : 'en-US'));
   const isIncognito = createMemo(() => Boolean(snapshot()?.isIncognito));
+  const resolvedMode = createMemo<'dark' | 'light'>(() => {
+    const s = settings();
+    if (isIncognito()) return 'dark';
+    return s.colorMode === 'system' ? (systemPrefersLight() ? 'light' : 'dark') : s.colorMode;
+  });
 
   createEffect(() => {
     const s = settings();
     const incog = isIncognito();
-    const resolvedMode = incog
-      ? 'dark'
-      : s.colorMode === 'system'
-        ? systemPrefersLight()
-          ? 'light'
-          : 'dark'
-        : s.colorMode;
 
     document.documentElement.dataset.theme = incog ? 'quiet-architectural' : s.themePreset;
-    document.documentElement.dataset.mode = resolvedMode;
+    document.documentElement.dataset.mode = resolvedMode();
     document.documentElement.lang = s.locale;
     document.title = `${getTitle(dict())} — MinBrowser`;
   });
@@ -71,5 +69,6 @@ export function useInternalPage(
     dict,
     numLocale,
     isIncognito,
+    resolvedMode,
   };
 }

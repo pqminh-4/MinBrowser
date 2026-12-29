@@ -21,7 +21,7 @@ import {
   ZoomOut,
 } from 'lucide-solid';
 import type { ScreenshotCapturePayload } from '@minbrowser/shared';
-import { useToast } from '../shared/InternalComponents';
+import { CustomSelect, CustomSlider, EmptyState, useToast } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 type ToolId = 'crop' | 'arrow' | 'rect' | 'ellipse' | 'line' | 'pen' | 'highlighter' | 'text' | 'blur';
@@ -659,17 +659,10 @@ export const ScreenshotApp: Component = () => {
             </For>
           </div>
 
-          <label style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px', 'font-size': '11px', color: 'var(--text-muted)', 'margin-left': '4px' }}>
+          <div class="shot-stroke-wrap">
             <span>{dict().screenshot.strokeSize}</span>
-            <input
-              type="range"
-              min={2}
-              max={12}
-              value={strokeScale()}
-              style={{ width: '64px' }}
-              onInput={(e) => setStrokeScale(Number(e.currentTarget.value))}
-            />
-          </label>
+            <CustomSlider min={2} max={12} value={strokeScale()} onChange={setStrokeScale} width="68px" />
+          </div>
         </div>
 
         <div class="shot-group">
@@ -682,6 +675,8 @@ export const ScreenshotApp: Component = () => {
           <button class="shot-tool-btn" onClick={handleReset} disabled={!hasImage()} title={dict().screenshot.reset}>
             <RotateCcw size={13} />
           </button>
+
+          <span class="shot-sep" />
 
           <button
             class="shot-tool-btn"
@@ -708,16 +703,18 @@ export const ScreenshotApp: Component = () => {
             <ZoomIn size={13} />
           </button>
 
-          <select
-            class="select-input"
-            style={{ height: '30px', 'font-size': '11.5px' }}
+          <span class="shot-sep" />
+
+          <CustomSelect<'png' | 'jpeg' | 'webp'>
             value={saveFormat()}
-            onChange={(e) => setSaveFormat(e.currentTarget.value as 'png' | 'jpeg' | 'webp')}
-          >
-            <option value="png">PNG</option>
-            <option value="jpeg">JPEG</option>
-            <option value="webp">WebP</option>
-          </select>
+            options={[
+              { value: 'png', label: 'PNG' },
+              { value: 'jpeg', label: 'JPEG' },
+              { value: 'webp', label: 'WebP' },
+            ]}
+            onChange={setSaveFormat}
+            style={{ 'min-width': '84px' }}
+          />
 
           <button class="shot-tool-btn" onClick={() => void handleCopy()} disabled={!hasImage()}>
             <Copy size={13} />
@@ -779,11 +776,7 @@ export const ScreenshotApp: Component = () => {
       <div class="shot-stage">
         <Show
           when={capture()}
-          fallback={
-            <div style={{ color: 'var(--text-muted)', padding: '64px 24px', 'text-align': 'center' }}>
-              {dict().screenshot.empty}
-            </div>
-          }
+          fallback={<EmptyState icon={<Camera size={18} />} message={dict().screenshot.empty} />}
         >
           <div class="shot-canvas-wrap">
             <canvas

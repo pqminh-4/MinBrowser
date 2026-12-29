@@ -14,9 +14,10 @@ body,
   overflow: hidden;
   font-family: var(--font-sans);
   font-size: 13px;
-  line-height: 1.4;
+  line-height: 1.45;
   color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
   user-select: none;
 }
 
@@ -40,7 +41,7 @@ button {
 
 :focus-visible {
   outline: 1.5px solid var(--border-accent);
-  outline-offset: -1px;
+  outline-offset: 1px;
 }
 
 ::-webkit-scrollbar {
@@ -64,4 +65,20 @@ button {
 .tabular {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+.selectable {
+  user-select: text;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }

@@ -6,6 +6,10 @@ import {
   type ContextMenuRenderPayload,
   type ThemePreset,
 } from '@minbrowser/shared';
+import {
+  registerTrustedChromeWebContents,
+  unregisterTrustedChromeWebContents,
+} from '../security/IpcGuard';
 
 const MAIN_COL_W = 284;
 const SUB_COL_W = 236;
@@ -82,6 +86,8 @@ export class ContextMenuManager {
     });
 
     win.setAlwaysOnTop(true, 'pop-up-menu');
+    const menuWcId = win.webContents.id;
+    registerTrustedChromeWebContents(menuWcId);
 
     const devServerUrl = process.env.ELECTRON_RENDERER_URL;
     if (devServerUrl) {
@@ -108,6 +114,7 @@ export class ContextMenuManager {
     });
 
     win.on('closed', () => {
+      unregisterTrustedChromeWebContents(menuWcId);
       this.popupWin = null;
       this.isLoaded = false;
     });

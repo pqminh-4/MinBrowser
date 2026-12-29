@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import type { ProfileRecord } from '@minbrowser/shared';
 
 const REGISTRY_FILENAME = 'profiles-registry.json';
@@ -14,9 +14,22 @@ interface ProfilesRegistryFile {
 export interface ParsedStartupFlags {
   profileId: string;
   userDataDir: string | null;
+  rootDataDir: string | null;
   isGuest: boolean;
   appUrl: string | null;
   initialUrl: string | null;
+}
+
+function parseSafeHttpUrl(raw: string): string | null {
+  try {
+    const u = new URL(raw.trim());
+    if (u.protocol === 'http:' || u.protocol === 'https:') {
+      return u.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -26,6 +39,7 @@ export interface ParsedStartupFlags {
 export function parseStartupFlags(argv: string[]): ParsedStartupFlags {
   let profileId = 'default';
   let userDataDir: string | null = null;
+  let rootDataDir: string | null = null;
   let isGuest = false;
   let appUrl: string | null = null;
   let initialUrl: string | null = null;
@@ -38,9 +52,23 @@ export function parseStartupFlags(argv: string[]): ParsedStartupFlags {
       profileId = arg.slice('--profile-id='.length).trim() || 'default';
     } else if (arg.startsWith('--user-data-dir=')) {
       userDataDir = arg.slice('--user-data-dir='.length).replace(/^"|"$/g, '').trim() || null;
+    } else if (arg.startsWith('--min-root-data-dir=')) {
+      rootDataDir = arg.slice('--min-root-data-dir='.length).replace(/^"|"$/g, '').trim() || null;
+    } else if (arg.startsWith('--app-b64=')) {
+      const encoded = arg.slice('--app-b64='.length).replace(/^"|"$/g, '').trim();
+      if (encoded) {
+        try {
+          const decoded = Buffer.from(encoded, 'base64url').toString('utf-8');
+          const safe = parseSafeHttpUrl(decoded);
+          if (safe) appUrl = safe;
+        } catch {
+          // Ignore invalid base64url payloads
+        }
+      }
     } else if (arg.startsWith('--app=')) {
       const candidate = arg.slice('--app='.length).replace(/^"|"$/g, '').trim();
-      if (/^https?:\/\//i.test(candidate)) appUrl = candidate;
+      const safe = parseSafeHttpUrl(candidate);
+      if (safe) appUrl = safe;
     } else if (!arg.startsWith('-') && /^(https?:\/\/|min:\/\/)/i.test(arg) && !initialUrl) {
       initialUrl = arg;
     }
@@ -50,7 +78,7 @@ export function parseStartupFlags(argv: string[]): ParsedStartupFlags {
     profileId = 'guest';
   }
 
-  return { profileId, userDataDir, isGuest, appUrl, initialUrl };
+  return { profileId, userDataDir, rootDataDir, isGuest, appUrl, initialUrl };
 }
 
 /**
@@ -194,8 +222,10 @@ export class ProfileManager {
 
     // Clean up isolated profile folder if strictly inside MinBrowser-Profiles
     try {
-      if (target.dataDir.startsWith(this.profilesParentDir) && existsSync(target.dataDir)) {
-        rmSync(target.dataDir, { recursive: true, force: true });
+      const resolvedParent = resolve(this.profilesParentDir);
+      const resolvedTarget = resolve(target.dataDir);
+      if (resolvedTarget.startsWith(resolvedParent + sep) && existsSync(resolvedTarget)) {
+        rmSync(resolvedTarget, { recursive: true, force: true });
       }
     } catch {
       // Directory may be open in another running profile process
@@ -212,6 +242,7 @@ export class ProfileManager {
     const args = [
       ...baseArgs,
       `--profile-id=${profile.id}`,
+      `--min-root-data-dir=${this.rootUserDataDir}`,
       `--user-data-dir=${profile.dataDir}`,
     ];
     const child = spawn(execPath, args, { detached: true, stdio: 'ignore' });
@@ -227,6 +258,7 @@ export class ProfileManager {
     const args = [
       ...baseArgs,
       '--guest',
+      `--min-root-data-dir=${this.rootUserDataDir}`,
       `--user-data-dir=${guestDir}`,
     ];
     const child = spawn(execPath, args, { detached: true, stdio: 'ignore' });

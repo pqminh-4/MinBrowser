@@ -2,6 +2,9 @@ export const IPC = {
   // Snapshot & lifecycle
   GET_SNAPSHOT: 'min:get-snapshot',
   STATE_UPDATED: 'min:state-updated',
+  ECO_UPDATED: 'min:eco-updated',
+  TAB_HOVER_THUMBNAIL: 'min:tab-hover-thumbnail',
+  SIDEBAR_HOVER_EXPAND: 'min:sidebar-hover-expand',
 
   // Window controls
   WIN_MINIMIZE: 'min:win-minimize',
@@ -46,6 +49,7 @@ export const IPC = {
   SPLIT_SWAP: 'min:split-swap',
   WEBPANEL_TOGGLE: 'min:webpanel-toggle',
   WEBPANEL_ADD: 'min:webpanel-add',
+  SIDE_PANEL_CLOSE: 'min:side-panel-close',
   PEEK_OPEN: 'min:peek-open',
   PEEK_CLOSE: 'min:peek-close',
   PEEK_PROMOTE_TO_TAB: 'min:peek-promote-to-tab',
@@ -73,6 +77,7 @@ export const IPC = {
   VAULT_CREATE: 'min:vault-create',
   VAULT_UPDATE: 'min:vault-update',
   VAULT_REVEAL_PASSWORD: 'min:vault-reveal-password',
+  VAULT_COPY_PASSWORD: 'min:vault-copy-password',
   VAULT_DELETE: 'min:vault-delete',
   VAULT_GENERATE_PASSWORD: 'min:vault-generate-password',
   VAULT_IMPORT_CHROME_CSV: 'min:vault-import-chrome-csv',
@@ -113,6 +118,10 @@ export const IPC = {
   OMNIBOX_SUGGEST_REMOTE: 'min:omnibox-suggest-remote',
   OVERLAY_OPEN: 'min:overlay-open',
   OVERLAY_CLOSE: 'min:overlay-close',
+  OVERLAY_RENDER: 'min:overlay-render',
+  OVERLAY_CLOSED_NOTIFY: 'min:overlay-closed-notify',
+  TAB_HOVER_SHOW: 'min:tab-hover-show',
+  TAB_HOVER_HIDE: 'min:tab-hover-hide',
 
   // Shield & Privacy
   SHIELD_TOGGLE_SITE: 'min:shield-toggle-site',
@@ -256,6 +265,13 @@ export const IPC = {
   // Content script signals
   CONTENT_SCROLL_SYNC: 'min:content-scroll-sync',
   CONTENT_FORM_DIRTY: 'min:content-form-dirty',
+
+  // OTA Auto-Updater (Ed25519 + SHA-256 verified)
+  UPDATE_GET_STATE: 'min:update-get-state',
+  UPDATE_CHECK: 'min:update-check',
+  UPDATE_DOWNLOAD: 'min:update-download',
+  UPDATE_INSTALL_NOW: 'min:update-install-now',
+  UPDATE_STATE_CHANGED: 'min:update-state-changed',
 
   // Shortcuts broadcast from main -> chrome
   SHORTCUT_FOCUS_OMNIBOX: 'min:shortcut-focus-omnibox',

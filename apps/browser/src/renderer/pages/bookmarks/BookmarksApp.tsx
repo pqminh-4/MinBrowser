@@ -2,7 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, 
 import { createStore, reconcile } from 'solid-js/store';
 import { Bookmark, Download, Folder, Globe, Pencil, Plus, Trash2, Upload, X } from 'lucide-solid';
 import { extractHostname, normalizeUserUrl, type BookmarkEntry } from '@minbrowser/shared';
-import { ConfirmDialog, useToast } from '../shared/InternalComponents';
+import { ConfirmDialog, EmptyState, SearchField, useToast } from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 export const BookmarksApp: Component = () => {
@@ -30,7 +30,7 @@ export const BookmarksApp: Component = () => {
         setStore('items', reconcile(list, { key: 'id' }));
       }
     } catch {
-      // Ignore transient IPC error
+      // Ignore
     }
   };
 
@@ -76,7 +76,6 @@ export const BookmarksApp: Component = () => {
 
   const folders = createMemo(() => [...folderCounts().keys()].sort((a, b) => a.localeCompare(b)));
 
-  // Reset active folder filter cleanly if deleting the last bookmark removed that folder
   createEffect(() => {
     const cur = folder();
     if (cur !== '__ALL__' && !folderCounts().has(cur)) {
@@ -152,8 +151,7 @@ export const BookmarksApp: Component = () => {
     setPendingDeleteId(null);
     if (!id) return;
     try {
-      const list = await api.deleteBookmark(id);
-      setStore('items', reconcile(list, { key: 'id' }));
+      setStore('items', reconcile(await api.deleteBookmark(id), { key: 'id' }));
     } catch {
       toast.show(dict().common.actionFailed, 'error');
     }
@@ -184,9 +182,7 @@ export const BookmarksApp: Component = () => {
     try {
       const res = await api.importBookmarksFile();
       setStore('items', reconcile(res.bookmarks, { key: 'id' }));
-      if (res.imported > 0) {
-        toast.show(`${dict().bookmarks.importedNotice}: +${res.imported}`);
-      }
+      if (res.imported > 0) toast.show(`${dict().bookmarks.importedNotice}: +${res.imported}`);
     } catch {
       toast.show(dict().common.actionFailed, 'error');
     }
@@ -195,12 +191,12 @@ export const BookmarksApp: Component = () => {
   return (
     <div class="page-shell">
       <div class="page-container">
-        <div class="page-header" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-end', gap: '12px', 'flex-wrap': 'wrap' }}>
+        <div class="page-header">
           <div>
             <h1>{dict().bookmarks.title}</h1>
             <p>{dict().bookmarks.subtitle}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
+          <div class="page-header-actions">
             <button class="chip-btn" onClick={onImport}>
               <Upload size={13} />
               <span>{dict().bookmarks.importFile}</span>
@@ -229,16 +225,14 @@ export const BookmarksApp: Component = () => {
           <form class="card-section" onSubmit={onCreate}>
             <div style={{ display: 'grid', 'grid-template-columns': '1fr 1.4fr 0.7fr auto', gap: '8px' }}>
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().newTab.shortcutTitle}
                 value={newTitle()}
                 onInput={(e) => setNewTitle(e.currentTarget.value)}
               />
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().newTab.shortcutUrl}
                 value={newUrl()}
@@ -246,8 +240,7 @@ export const BookmarksApp: Component = () => {
                 required
               />
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().bookmarks.folderLabel}
                 value={newFolder()}
@@ -260,60 +253,52 @@ export const BookmarksApp: Component = () => {
           </form>
         </Show>
 
-        {/* Folder Filter Chips (drop bookmarks here to move folders) */}
-        <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap', 'align-items': 'center' }}>
-          <button
-            class="chip-btn"
-            classList={{ active: folder() === '__ALL__' }}
-            onClick={() => setFolder('__ALL__')}
-          >
-            {dict().bookmarks.folderAll} ({store.items.length})
-          </button>
-          <For each={folders()}>
-            {(f) => (
-              <button
-                class="chip-btn"
-                classList={{ active: folder() === f }}
-                onClick={() => setFolder(f)}
-                onDblClick={() => setRenamingFolder({ oldName: f, nextName: f })}
-                onDragOver={(e) => {
-                  if (draggingId()) e.preventDefault();
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  void onDropOntoFolder(f);
-                }}
-                title={`${f} (${dict().bookmarks.renameFolder}: double-click)`}
-              >
-                <Folder size={12} />
-                <span>{f}</span>
-                <span class="tabular" style={{ opacity: 0.7 }}>({folderCounts().get(f) ?? 0})</span>
-              </button>
-            )}
-          </For>
+        <div class="page-toolbar">
+          <div style={{ display: 'flex', gap: '6px', 'flex-wrap': 'wrap', 'align-items': 'center' }}>
+            <button class="chip-btn" classList={{ active: folder() === '__ALL__' }} onClick={() => setFolder('__ALL__')}>
+              {dict().bookmarks.folderAll} ({store.items.length})
+            </button>
+            <For each={folders()}>
+              {(f) => (
+                <button
+                  class="chip-btn"
+                  classList={{ active: folder() === f }}
+                  onClick={() => setFolder(f)}
+                  onDblClick={() => setRenamingFolder({ oldName: f, nextName: f })}
+                  onDragOver={(e) => {
+                    if (draggingId()) e.preventDefault();
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    void onDropOntoFolder(f);
+                  }}
+                  title={`${f} (${dict().bookmarks.renameFolder}: double-click)`}
+                >
+                  <Folder size={12} />
+                  <span>{f}</span>
+                  <span class="tabular" style={{ opacity: 0.65 }}>({folderCounts().get(f) ?? 0})</span>
+                </button>
+              )}
+            </For>
+          </div>
+
+          <SearchField
+            width="250px"
+            placeholder={dict().bookmarks.searchPlaceholder}
+            value={query()}
+            onInput={setQuery}
+          />
         </div>
 
-        <input
-          class="history-search"
-          type="text"
-          placeholder={dict().bookmarks.searchPlaceholder}
-          value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
-        />
-
-        <div style={{ display: 'flex', 'flex-direction': 'column', gap: '6px' }}>
-          <Show
-            when={filtered().length > 0}
-            fallback={
-              <div style={{ padding: '44px 0', 'text-align': 'center', color: 'var(--text-muted)' }}>
-                {dict().bookmarks.empty}
-              </div>
-            }
-          >
+        <Show
+          when={filtered().length > 0}
+          fallback={<EmptyState icon={<Bookmark size={18} />} message={dict().bookmarks.empty} />}
+        >
+          <div class="hairline-group">
             <For each={filtered()}>
               {(bm) => (
                 <div
-                  class="history-item"
+                  class="list-row"
                   draggable={true}
                   onDragStart={() => setDraggingId(bm.id)}
                   onDragEnd={() => setDraggingId(null)}
@@ -330,7 +315,7 @@ export const BookmarksApp: Component = () => {
                   }}
                 >
                   <button
-                    style={{ flex: 1, 'min-width': 0, 'text-align': 'left', display: 'flex', 'align-items': 'center', gap: '10px' }}
+                    class="list-row-clickable"
                     onClick={() => void api.navigate(bm.url)}
                     onMouseDown={(e) => {
                       if (e.button === 1) {
@@ -339,33 +324,28 @@ export const BookmarksApp: Component = () => {
                       }
                     }}
                   >
-                    <Show
-                      when={bm.favicon}
-                      fallback={<Bookmark size={14} color="var(--accent)" style={{ 'flex-shrink': 0 }} />}
-                    >
-                      <img
-                        src={bm.favicon!}
-                        alt=""
-                        style={{ width: '16px', height: '16px', 'object-fit': 'contain', 'border-radius': '3px', 'flex-shrink': 0 }}
-                        onError={(e) => {
-                          e.currentTarget.style.display = 'none';
-                        }}
-                      />
-                    </Show>
-                    <div style={{ 'min-width': 0 }}>
-                      <div style={{ 'font-weight': 500, overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                        {bm.title}
-                      </div>
-                      <div style={{ 'font-size': '11.5px', color: 'var(--text-muted)', display: 'flex', 'align-items': 'center', gap: '6px' }}>
+                    <div class="list-icon-box">
+                      <Show when={bm.favicon} fallback={<Bookmark size={14} color="var(--accent)" />}>
+                        <img
+                          src={bm.favicon!}
+                          alt=""
+                          style={{ width: '16px', height: '16px', 'object-fit': 'contain', 'border-radius': '3px' }}
+                          onError={(e) => {
+                            e.currentTarget.style.display = 'none';
+                          }}
+                        />
+                      </Show>
+                    </div>
+                    <div class="list-row-body">
+                      <div class="list-row-title">{bm.title}</div>
+                      <div class="list-row-meta">
                         <Globe size={11} />
-                        <span style={{ overflow: 'hidden', 'text-overflow': 'ellipsis', 'white-space': 'nowrap' }}>
-                          {extractHostname(bm.url)} · {normalizedFolder(bm)}
-                        </span>
+                        <span>{extractHostname(bm.url)} · {normalizedFolder(bm)}</span>
                       </div>
                     </div>
                   </button>
 
-                  <div style={{ display: 'flex', gap: '4px' }}>
+                  <div class="list-row-actions">
                     <button
                       class="ghost-icon-btn"
                       onClick={() =>
@@ -375,30 +355,24 @@ export const BookmarksApp: Component = () => {
                     >
                       <Pencil size={13} />
                     </button>
-                    <button
-                      class="ghost-icon-btn"
-                      onClick={() => setPendingDeleteId(bm.id)}
-                      title={dict().bookmarks.delete}
-                    >
+                    <button class="ghost-icon-btn" onClick={() => setPendingDeleteId(bm.id)} title={dict().bookmarks.delete}>
                       <Trash2 size={14} />
                     </button>
                   </div>
                 </div>
               )}
             </For>
-          </Show>
-        </div>
+          </div>
+        </Show>
       </div>
 
-      {/* Edit Bookmark Modal */}
       <Show when={editing()}>
         {(ed) => (
           <div class="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setEditing(null); }}>
             <form class="modal-card" onSubmit={onSaveEdit}>
-              <div style={{ 'font-size': '15px', 'font-weight': 600 }}>{dict().bookmarks.editTitle}</div>
+              <div class="section-title">{dict().bookmarks.editTitle}</div>
               <input
-                class="history-search"
-                style={{ height: '36px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().newTab.shortcutTitle}
                 value={ed().title}
@@ -406,8 +380,7 @@ export const BookmarksApp: Component = () => {
                 required
               />
               <input
-                class="history-search"
-                style={{ height: '36px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().newTab.shortcutUrl}
                 value={ed().url}
@@ -415,8 +388,7 @@ export const BookmarksApp: Component = () => {
                 required
               />
               <input
-                class="history-search"
-                style={{ height: '36px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().bookmarks.folderLabel}
                 value={ed().folder}
@@ -435,7 +407,6 @@ export const BookmarksApp: Component = () => {
         )}
       </Show>
 
-      {/* Rename Folder Modal */}
       <Show when={renamingFolder()}>
         {(rf) => (
           <div class="modal-backdrop" onClick={(e) => { if (e.target === e.currentTarget) setRenamingFolder(null); }}>
@@ -451,10 +422,9 @@ export const BookmarksApp: Component = () => {
                 setRenamingFolder(null);
               }}
             >
-              <div style={{ 'font-size': '15px', 'font-weight': 600 }}>{dict().bookmarks.renameFolder}</div>
+              <div class="section-title">{dict().bookmarks.renameFolder}</div>
               <input
-                class="history-search"
-                style={{ height: '36px' }}
+                class="text-input"
                 type="text"
                 value={rf().nextName}
                 onInput={(e) => setRenamingFolder({ ...rf(), nextName: e.currentTarget.value })}

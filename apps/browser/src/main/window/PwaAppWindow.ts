@@ -5,8 +5,32 @@ import { extractHostname } from '@minbrowser/shared';
 import type { PermissionManager } from '../permissions/PermissionManager';
 import type { ShieldManager } from '../shield/ShieldManager';
 
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+export function buildPwaShortcutArgs(rawUrl: string, isPackaged: boolean, appPath: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    const encoded = Buffer.from(parsed.toString(), 'utf-8').toString('base64url');
+    return isPackaged ? `--app-b64=${encoded}` : `"${appPath}" --app-b64=${encoded}`;
+  } catch {
+    return null;
+  }
+}
+
+export function sanitizePwaShortcutName(name: string, fallbackUrl: string): string {
+  let clean = (name || '')
+    .replace(/[<>:"/\\|?*\u0000-\u001F]+/g, '')
+    .replace(/[. ]+$/g, '')
+    .trim()
+    .slice(0, 60);
+  if (!clean) clean = extractHostname(fallbackUrl).replace(/[<>:"/\\|?*]+/g, '').trim() || 'MinBrowser App';
+  if (WINDOWS_RESERVED_NAME_RE.test(clean)) clean = `App-${clean}`;
+  return clean;
+}
+
 /**
- * Edge / Chrome style Standalone PWA App Window (`--app=<url>`):
+ * Edge / Chrome style Standalone PWA App Window (`--app-b64=<encoded>` or `--app=<url>`):
  * Opens a web app in a clean distraction-free window with persistent cookies,
  * Shield protection, and optional Windows Desktop shortcut creation.
  */
@@ -14,6 +38,7 @@ export function openStandalonePwaWindow(options: {
   url: string;
   title?: string;
   partition?: string;
+  backgroundColor?: string;
   shield?: ShieldManager | null;
   permissions?: PermissionManager | null;
   preloadDir: string;
@@ -33,7 +58,7 @@ export function openStandalonePwaWindow(options: {
     minWidth: 480,
     minHeight: 360,
     title: options.title || domain,
-    backgroundColor: '#151A20',
+    backgroundColor: options.backgroundColor || '#1A2130',
     autoHideMenuBar: true,
     icon: existsSync(iconCandidate) ? iconCandidate : undefined,
     webPreferences: {
@@ -70,17 +95,16 @@ export function openStandalonePwaWindow(options: {
 }
 
 /**
- * Creates a Windows Desktop `.lnk` shortcut launching MinBrowser directly in `--app=<url>` mode.
+ * Creates a Windows Desktop `.lnk` shortcut launching MinBrowser directly in `--app-b64=<encoded>` mode.
  */
 export function createWindowsPwaShortcut(name: string, url: string): boolean {
   if (process.platform !== 'win32') return false;
   try {
-    const safeName = name.replace(/[<>:"/\\|?*]+/g, '').trim().slice(0, 60) || extractHostname(url);
+    const args = buildPwaShortcutArgs(url, app.isPackaged, app.getAppPath());
+    if (!args) return false;
+    const safeName = sanitizePwaShortcutName(name, url);
     const desktopPath = app.getPath('desktop');
     const shortcutPath = join(desktopPath, `${safeName}.lnk`);
-    const args = app.isPackaged
-      ? `--app="${url}"`
-      : `"${app.getAppPath()}" --app="${url}"`;
 
     return shell.writeShortcutLink(shortcutPath, 'create', {
       target: process.execPath,

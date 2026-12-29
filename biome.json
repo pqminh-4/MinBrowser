@@ -1,0 +1,54 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+	"files": {
+		"includes": [
+			"apps/browser/src/**/*.ts",
+			"apps/browser/src/**/*.tsx",
+			"packages/shared/src/**/*.ts",
+			"scripts/**/*.mjs",
+			"!**/out",
+			"!**/dist",
+			"!**/release",
+			"!**/node_modules"
+		]
+	},
+	"formatter": {
+		"enabled": false
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "none",
+			"correctness": {
+				"noConstAssign": "error",
+				"noGlobalObjectCalls": "error",
+				"noInvalidConstructorSuper": "error",
+				"noSetterReturn": "error",
+				"noUnreachable": "error",
+				"noUnreachableSuper": "error",
+				"noUnsafeFinally": "error",
+				"noUnsafeOptionalChaining": "error",
+				"useIsNan": "error",
+				"useValidTypeof": "error"
+			},
+			"suspicious": {
+				"noAsyncPromiseExecutor": "error",
+				"noCompareNegZero": "error",
+				"noDuplicateCase": "error",
+				"noDuplicateClassMembers": "error",
+				"noDuplicateJsxProps": "error",
+				"noDuplicateObjectKeys": "error",
+				"noDuplicateParameters": "error",
+				"noExtraNonNullAssertion": "error",
+				"noFunctionAssign": "error",
+				"noRedeclare": "error",
+				"noSelfCompare": "error",
+				"noShadowRestrictedNames": "error",
+				"noSparseArray": "error"
+			},
+			"security": {
+				"noGlobalEval": "error"
+			}
+		}
+	}
+}

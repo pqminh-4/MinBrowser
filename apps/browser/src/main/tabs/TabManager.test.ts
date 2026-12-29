@@ -99,7 +99,15 @@ const hoisted = vi.hoisted(() => {
 
   const fakeSessions = new Map<
     string,
-    { partition: string; setPermissionRequestHandler: ReturnType<typeof vi.fn> }
+    {
+      partition: string;
+      setPermissionRequestHandler: ReturnType<typeof vi.fn>;
+      clearCache: ReturnType<typeof vi.fn>;
+      clearStorageData: ReturnType<typeof vi.fn>;
+      setWebRTCIPHandlingPolicy: ReturnType<typeof vi.fn>;
+      setCertificateVerifyProc: ReturnType<typeof vi.fn>;
+      setSpellCheckerLanguages: ReturnType<typeof vi.fn>;
+    }
   >();
 
   return { FakeWebContents, FakeWebContentsView, fakeSessions };
@@ -122,12 +130,25 @@ vi.mock('electron', () => ({
     defaultSession: {
       partition: 'default',
       setPermissionRequestHandler: vi.fn(),
+      clearCache: vi.fn(async () => {}),
+      clearStorageData: vi.fn(async () => {}),
+      setWebRTCIPHandlingPolicy: vi.fn(),
+      setCertificateVerifyProc: vi.fn(),
+      setSpellCheckerLanguages: vi.fn(),
       protocol: { handle: vi.fn() },
     },
     fromPartition: vi.fn((p: string) => {
       let s = hoisted.fakeSessions.get(p);
       if (!s) {
-        s = { partition: p, setPermissionRequestHandler: vi.fn() };
+        s = {
+          partition: p,
+          setPermissionRequestHandler: vi.fn(),
+          clearCache: vi.fn(async () => {}),
+          clearStorageData: vi.fn(async () => {}),
+          setWebRTCIPHandlingPolicy: vi.fn(),
+          setCertificateVerifyProc: vi.fn(),
+          setSpellCheckerLanguages: vi.fn(),
+        };
         hoisted.fakeSessions.set(p, s);
       }
       return s;

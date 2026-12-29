@@ -1,3 +1,4 @@
+mod scriptlets;
 mod url_cleaner;
 
 use std::collections::HashSet;
@@ -36,7 +37,8 @@ impl MinAdblockEngine {
     pub fn from_rules(rules: Vec<String>) -> Self {
         let mut filter_set = FilterSet::new(false);
         filter_set.add_filter_list(rules.join("\n"), ParseOptions::default());
-        let engine = Engine::new_with_filter_set(filter_set);
+        let mut engine = Engine::new_with_filter_set(filter_set);
+        engine.use_resources(scriptlets::builtin_resources());
         Self { engine }
     }
 
@@ -50,6 +52,7 @@ impl MinAdblockEngine {
                 format!("Failed to deserialize adblock engine snapshot: {:?}", err),
             )
         })?;
+        engine.use_resources(scriptlets::builtin_resources());
         Ok(Self { engine })
     }
 
@@ -193,5 +196,23 @@ mod tests {
         )
         .unwrap();
         assert!(restored.check_network_request(&req).should_block());
+    }
+
+    #[test]
+    fn injects_builtin_scriptlet_resources() {
+        let mut filter_set = FilterSet::new(false);
+        filter_set.add_filter_list(
+            "example.com##+js(set-constant, adBlocked, true)".to_string(),
+            ParseOptions::default(),
+        );
+        let mut engine = Engine::new_with_filter_set(filter_set);
+        engine.use_resources(scriptlets::builtin_resources());
+
+        let cosmetics = engine.url_cosmetic_resources("https://example.com/article");
+        assert!(
+            !cosmetics.injected_script.is_empty(),
+            "scriptlet should be resolved from builtin resources"
+        );
+        assert!(cosmetics.injected_script.contains("adBlocked"));
     }
 }

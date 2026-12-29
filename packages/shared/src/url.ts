@@ -177,6 +177,14 @@ export function resolveOmniboxInput(
   };
 }
 
+export function normalizeVietnameseSearchText(input: string): string {
+  return (input || '')
+    .replace(/[đĐ]/g, (ch) => (ch === 'đ' ? 'd' : 'D'))
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 export function extractHostname(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);

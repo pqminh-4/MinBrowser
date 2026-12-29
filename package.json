@@ -10,12 +10,16 @@
     "build": "pnpm --filter @minbrowser/shared build && pnpm --filter @minbrowser/browser build",
     "dist:dir": "pnpm build && pnpm --filter @minbrowser/browser dist:dir",
     "dist:win": "pnpm build && pnpm --filter @minbrowser/browser dist:win",
+    "dist:win:msi": "pnpm build && pnpm --filter @minbrowser/browser dist:win:msi",
+    "sign:release": "node scripts/sign-release-manifest.mjs",
+    "lint": "biome lint .",
     "typecheck": "pnpm --filter @minbrowser/shared typecheck && pnpm --filter @minbrowser/browser typecheck",
     "test:rust": "cargo test --manifest-path packages/adblock-native/Cargo.toml",
     "test:unit": "pnpm --filter @minbrowser/shared test && pnpm --filter @minbrowser/browser test:unit",
     "test": "pnpm test:rust && pnpm test:unit"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
     "typescript": "^5.8.2",
     "vitest": "^4.0.0"
   }

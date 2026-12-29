@@ -15,7 +15,14 @@ import {
   X,
 } from 'lucide-solid';
 import { extractHostname, type VaultEntrySummary, type VaultStatus } from '@minbrowser/shared';
-import { ConfirmDialog, useToast } from '../shared/InternalComponents';
+import {
+  ConfirmDialog,
+  CustomCheckbox,
+  CustomSlider,
+  EmptyState,
+  SearchField,
+  useToast,
+} from '../shared/InternalComponents';
 import { useInternalPage } from '../shared/useInternalPage';
 
 const AUTO_HIDE_MS = 30_000;
@@ -41,7 +48,6 @@ export const PasswordsApp: Component = () => {
 
   const toast = useToast(3200);
   const revealTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let clipboardTimer: ReturnType<typeof setTimeout> | null = null;
 
   const refresh = async () => {
     try {
@@ -49,24 +55,20 @@ export const PasswordsApp: Component = () => {
       setVaultStatus(status);
       setEntries(list);
     } catch {
-      // Ignore transient IPC error
+      // Ignore
     }
   };
 
-  const { api, dict, numLocale } = useInternalPage(
-    (d) => d.vault.title,
-    () => {
-      // Refresh vault entries live when saved from Save Password banner or E2EE Sync
-      void api.listVaultEntries().then(setEntries).catch(() => {});
-    },
-  );
+  const { api, dict, numLocale } = useInternalPage((d) => d.vault.title);
 
   onMount(() => {
     void refresh();
+    const onFocus = () => void refresh();
+    window.addEventListener('focus', onFocus);
     onCleanup(() => {
+      window.removeEventListener('focus', onFocus);
       for (const t of revealTimers.values()) clearTimeout(t);
       revealTimers.clear();
-      if (clipboardTimer) clearTimeout(clipboardTimer);
     });
   });
 
@@ -199,35 +201,26 @@ export const PasswordsApp: Component = () => {
     }
     const pw = await api.revealVaultPassword(id).catch(() => null);
     if (pw) {
-      // Functional update eliminates concurrent reveal race condition
       setRevealedMap((prev) => ({ ...prev, [id]: pw }));
       const prevTimer = revealTimers.get(id);
       if (prevTimer) clearTimeout(prevTimer);
-      revealTimers.set(
-        id,
-        setTimeout(() => hideRevealed(id), AUTO_HIDE_MS),
-      );
+      revealTimers.set(id, setTimeout(() => hideRevealed(id), AUTO_HIDE_MS));
     }
   };
 
   const copyPassword = async (id: string) => {
     try {
-      const pw = revealedMap()[id] ?? (await api.revealVaultPassword(id));
-      if (!pw) return;
-      await navigator.clipboard.writeText(pw);
+      // Copy & 30s auto-clear happen inside Main Process so switching tabs never triggers Document NotFocused errors
+      const res = await api.copyVaultPassword(id);
+      if (res.authCanceled) {
+        toast.show(dict().vault.authCanceled, 'error');
+        return;
+      }
+      if (!res.ok) {
+        toast.show(dict().common.copyFailed, 'error');
+        return;
+      }
       toast.show(dict().vault.copiedAutoClear);
-
-      if (clipboardTimer) clearTimeout(clipboardTimer);
-      clipboardTimer = setTimeout(() => {
-        clipboardTimer = null;
-        void navigator.clipboard
-          .readText()
-          .then((current) => {
-            if (current === pw) return navigator.clipboard.writeText('');
-            return undefined;
-          })
-          .catch(() => {});
-      }, AUTO_HIDE_MS);
     } catch {
       toast.show(dict().common.copyFailed, 'error');
     }
@@ -247,26 +240,24 @@ export const PasswordsApp: Component = () => {
     setPendingDeleteId(null);
     if (!id) return;
     hideRevealed(id);
-    const updated = await api.deleteVaultEntry(id);
-    setEntries(updated);
+    setEntries(await api.deleteVaultEntry(id));
   };
 
   return (
     <div class="page-shell">
       <div class="page-container">
-        <div class="page-header" style={{ display: 'flex', 'justify-content': 'space-between', 'align-items': 'flex-end', gap: '12px', 'flex-wrap': 'wrap' }}>
+        <div class="page-header">
           <div>
             <h1>{dict().vault.title}</h1>
             <p>{dict().vault.subtitle}</p>
           </div>
-          <div style={{ display: 'flex', gap: '8px', 'flex-wrap': 'wrap' }}>
-            <button class="chip-btn" style={{ height: '32px' }} onClick={onImportCsv} disabled={vaultStatus().locked}>
+          <div class="page-header-actions">
+            <button class="chip-btn" onClick={onImportCsv} disabled={vaultStatus().locked}>
               <Upload size={13} />
               <span>{dict().vault.importCsv}</span>
             </button>
             <button
               class="chip-btn"
-              style={{ height: '32px' }}
               onClick={() => setConfirmExportOpen(true)}
               disabled={vaultStatus().locked || entries().length === 0}
             >
@@ -310,8 +301,7 @@ export const PasswordsApp: Component = () => {
             </div>
             <div style={{ display: 'grid', 'grid-template-columns': '1fr 1fr', gap: '10px' }}>
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().vault.siteUrl}
                 value={siteInput()}
@@ -319,16 +309,14 @@ export const PasswordsApp: Component = () => {
                 required
               />
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().vault.siteTitle}
                 value={titleInput()}
                 onInput={(e) => setTitleInput(e.currentTarget.value)}
               />
               <input
-                class="history-search"
-                style={{ height: '34px' }}
+                class="text-input"
                 type="text"
                 placeholder={dict().vault.username}
                 value={userInput()}
@@ -336,8 +324,8 @@ export const PasswordsApp: Component = () => {
               />
               <div style={{ display: 'flex', gap: '6px' }}>
                 <input
-                  class="history-search tabular"
-                  style={{ height: '34px', flex: 1 }}
+                  class="text-input tabular"
+                  style={{ flex: 1 }}
                   type={showFormPass() ? 'text' : 'password'}
                   placeholder={dict().vault.password}
                   value={passInput()}
@@ -365,30 +353,16 @@ export const PasswordsApp: Component = () => {
               </div>
             </div>
 
-            <div style={{ display: 'flex', 'align-items': 'center', gap: '12px', 'flex-wrap': 'wrap', 'font-size': '12px', color: 'var(--text-secondary)' }}>
-              <label style={{ display: 'inline-flex', 'align-items': 'center', gap: '6px' }}>
-                <span>{dict().vault.passwordLength}: {genLength()}</span>
-                <input
-                  type="range"
-                  min={12}
-                  max={40}
-                  value={genLength()}
-                  onInput={(e) => setGenLength(Number(e.currentTarget.value))}
-                />
-              </label>
-              <label style={{ display: 'inline-flex', 'align-items': 'center', gap: '5px', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={genSymbols()}
-                  onChange={(e) => setGenSymbols(e.currentTarget.checked)}
-                />
-                <span>!@#$%</span>
-              </label>
+            <div style={{ display: 'flex', 'align-items': 'center', gap: '16px', 'flex-wrap': 'wrap', 'font-size': '12px', color: 'var(--text-secondary)' }}>
+              <div style={{ display: 'inline-flex', 'align-items': 'center', gap: '8px' }}>
+                <span class="tabular">{dict().vault.passwordLength}: {genLength()}</span>
+                <CustomSlider min={12} max={40} value={genLength()} onChange={setGenLength} />
+              </div>
+              <CustomCheckbox checked={genSymbols()} onChange={setGenSymbols} label="!@#$%" />
             </div>
 
             <input
-              class="history-search"
-              style={{ height: '34px' }}
+              class="text-input"
               type="text"
               placeholder={dict().vault.notes}
               value={notesInput()}
@@ -405,111 +379,102 @@ export const PasswordsApp: Component = () => {
           </form>
         </Show>
 
-        <input
-          class="history-search"
-          type="text"
+        <SearchField
           placeholder={dict().vault.searchPlaceholder}
           value={query()}
-          onInput={(e) => setQuery(e.currentTarget.value)}
+          onInput={setQuery}
         />
 
-        <div style={{ display: 'flex', 'flex-direction': 'column', gap: '8px' }}>
-          <Show
-            when={filtered().length > 0}
-            fallback={
-              <div class="card-section" style={{ 'text-align': 'center', padding: '42px 24px', color: 'var(--text-secondary)' }}>
-                {dict().vault.empty}
-              </div>
-            }
-          >
+        <Show
+          when={filtered().length > 0}
+          fallback={<EmptyState icon={<KeyRound size={18} />} message={dict().vault.empty} />}
+        >
+          <div class="hairline-group">
             <For each={filtered()}>
               {(entry) => (
-                <div class="card-section" style={{ padding: '14px 16px', gap: '8px' }}>
-                  <div style={{ display: 'flex', 'align-items': 'center', 'justify-content': 'space-between', gap: '12px' }}>
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '12px', 'min-width': 0 }}>
-                      <div class="ext-icon-box" style={{ width: '34px', height: '34px' }}>
-                        <KeyRound size={15} color="var(--accent)" />
-                      </div>
-                      <div style={{ 'min-width': 0 }}>
-                        <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
-                          <span style={{ 'font-weight': 600 }}>{entry.title}</span>
-                          <button
-                            class="badge-pill"
-                            style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px' }}
-                            onClick={() => void api.createTab(entry.origin)}
-                            title={entry.origin}
-                          >
-                            <span>{extractHostname(entry.origin)}</span>
-                            <ExternalLink size={10} />
-                          </button>
-                          <Show when={entry.lastUsedAt}>
-                            <span class="tabular" style={{ 'font-size': '10.5px', color: 'var(--text-muted)' }}>
-                              {dict().vault.lastUsed}: {new Date(entry.lastUsedAt!).toLocaleDateString(numLocale())}
-                            </span>
-                          </Show>
-                        </div>
-                        <div class="tabular selectable" style={{ 'font-size': '12px', color: 'var(--text-secondary)', 'margin-top': '2px' }}>
-                          {entry.username || '—'} ·{' '}
-                          <span style={{ color: revealedMap()[entry.id] ? 'var(--accent-text)' : 'var(--text-muted)' }}>
-                            {revealedMap()[entry.id] ?? '••••••••••••'}
+                <div class="list-row">
+                  <div style={{ display: 'flex', 'align-items': 'center', gap: '12px', 'min-width': 0, flex: 1 }}>
+                    <div class="list-icon-box">
+                      <KeyRound size={15} color="var(--accent)" />
+                    </div>
+                    <div class="list-row-body">
+                      <div style={{ display: 'flex', 'align-items': 'center', gap: '8px', 'flex-wrap': 'wrap' }}>
+                        <span class="list-row-title">{entry.title}</span>
+                        <button
+                          class="badge-pill"
+                          style={{ display: 'inline-flex', 'align-items': 'center', gap: '4px' }}
+                          onClick={() => void api.createTab(entry.origin)}
+                          title={entry.origin}
+                        >
+                          <span>{extractHostname(entry.origin)}</span>
+                          <ExternalLink size={10} />
+                        </button>
+                        <Show when={entry.lastUsedAt}>
+                          <span class="tabular" style={{ 'font-size': '10.5px', color: 'var(--text-muted)' }}>
+                            {dict().vault.lastUsed}: {new Date(entry.lastUsedAt!).toLocaleDateString(numLocale())}
                           </span>
-                        </div>
-                        <Show when={entry.notes}>
-                          <div class="selectable" style={{ 'font-size': '11.5px', color: 'var(--text-muted)', 'margin-top': '3px' }}>
-                            {entry.notes}
-                          </div>
                         </Show>
                       </div>
+                      <div class="list-row-meta tabular selectable">
+                        <span>{entry.username || '—'}</span>
+                        <span>·</span>
+                        <span style={{ color: revealedMap()[entry.id] ? 'var(--accent-text)' : 'var(--text-muted)' }}>
+                          {revealedMap()[entry.id] ?? '••••••••••••'}
+                        </span>
+                      </div>
+                      <Show when={entry.notes}>
+                        <div class="list-row-meta selectable">{entry.notes}</div>
+                      </Show>
                     </div>
+                  </div>
 
-                    <div style={{ display: 'flex', 'align-items': 'center', gap: '4px', 'flex-shrink': 0 }}>
-                      <button
-                        class="ghost-icon-btn"
-                        onClick={() => void copyUsername(entry.username)}
-                        title={dict().vault.copyUser}
-                        disabled={!entry.username}
-                      >
-                        <Copy size={13} />
-                      </button>
-                      <button
-                        class="ghost-icon-btn"
-                        onClick={() => void toggleReveal(entry.id)}
-                        title={revealedMap()[entry.id] ? dict().vault.hide : dict().vault.reveal}
-                        disabled={vaultStatus().locked}
-                      >
-                        {revealedMap()[entry.id] ? <EyeOff size={14} /> : <Eye size={14} />}
-                      </button>
-                      <button
-                        class="chip-btn"
-                        onClick={() => void copyPassword(entry.id)}
-                        title={dict().vault.copyPass}
-                        disabled={vaultStatus().locked}
-                      >
-                        <KeyRound size={12} />
-                        <span>{dict().vault.copyPass.split(' (')[0]}</span>
-                      </button>
-                      <button
-                        class="ghost-icon-btn"
-                        onClick={() => void openEditForm(entry)}
-                        title={dict().common.edit}
-                        disabled={vaultStatus().locked}
-                      >
-                        <Pencil size={13} />
-                      </button>
-                      <button
-                        class="ghost-icon-btn"
-                        onClick={() => setPendingDeleteId(entry.id)}
-                        title={dict().common.delete}
-                      >
-                        <Trash2 size={14} />
-                      </button>
-                    </div>
+                  <div class="list-row-actions">
+                    <button
+                      class="ghost-icon-btn"
+                      onClick={() => void copyUsername(entry.username)}
+                      title={dict().vault.copyUser}
+                      disabled={!entry.username}
+                    >
+                      <Copy size={13} />
+                    </button>
+                    <button
+                      class="ghost-icon-btn"
+                      onClick={() => void toggleReveal(entry.id)}
+                      title={revealedMap()[entry.id] ? dict().vault.hide : dict().vault.reveal}
+                      disabled={vaultStatus().locked}
+                    >
+                      {revealedMap()[entry.id] ? <EyeOff size={14} /> : <Eye size={14} />}
+                    </button>
+                    <button
+                      class="chip-btn"
+                      onClick={() => void copyPassword(entry.id)}
+                      title={dict().vault.copyPass}
+                      disabled={vaultStatus().locked}
+                    >
+                      <KeyRound size={12} />
+                      <span>{dict().vault.copyPass.split(' (')[0]}</span>
+                    </button>
+                    <button
+                      class="ghost-icon-btn"
+                      onClick={() => void openEditForm(entry)}
+                      title={dict().common.edit}
+                      disabled={vaultStatus().locked}
+                    >
+                      <Pencil size={13} />
+                    </button>
+                    <button
+                      class="ghost-icon-btn"
+                      onClick={() => setPendingDeleteId(entry.id)}
+                      title={dict().common.delete}
+                    >
+                      <Trash2 size={14} />
+                    </button>
                   </div>
                 </div>
               )}
             </For>
-          </Show>
-        </div>
+          </div>
+        </Show>
       </div>
 
       <ConfirmDialog
